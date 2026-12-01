@@ -66,8 +66,8 @@ DAG runs and which downstream services activate:
 
 | Type | Workflow Template | Purpose |
 |---|---|---|
-| `VALIDATION` | `validator.yaml` | vLLM server health + inference smoke test → optional promote-trigger for the validated ModelCar |
-| `PERFORMANCE` | `guidellm.yaml` | GuideLLM benchmarking → throughput/latency metrics |
+| `VALIDATION` | `validator.yaml` | vLLM server health + inference smoke test -> optional promote-trigger for the validated ModelCar |
+| `PERFORMANCE` | `guidellm.yaml` | GuideLLM benchmarking -> throughput/latency metrics |
 | `EVALHUB_SECURITY` | `evalhub.yaml` | Garak safety evaluations via EvalHub |
 | `EVALHUB_ACCURACY` | `evalhub.yaml` | inspect-ai quality evaluations via EvalHub, surfaced to consumers as EvalHub Quality |
 
@@ -75,7 +75,7 @@ DAG runs and which downstream services activate:
 
 | Service | Role |
 |---|---|
-| `api_server` | FastAPI REST API — experiment lifecycle, model management, plan execution, release promotion |
+| `api_server` | FastAPI REST API - experiment lifecycle, model management, plan execution, release promotion |
 | `validator` | Validates vLLM server health and inference endpoints before benchmarks run |
 | `deployment_ingestor` | Records cold-start metrics and machine metadata after the inference server starts |
 | `guidellm_ingestor` | Loads GuideLLM benchmark reports (throughput, latency, token counts) into the database |
@@ -102,10 +102,10 @@ HAProxy bearer-token gateway when `mcp.enabled` is set.
 ### Experiment Lifecycle
 
 ```text
-ExperimentPlan  →  Experiment  →  Deployment  →  Run
-                       │              │
-                       │              └── 1 Argo Workflow per Deployment
-                       └── many Deployments (one per model × gpu_count combination)
+ExperimentPlan  ->  Experiment  ->  Deployment  ->  Run
+                       |              |
+                       |              +-- 1 Argo Workflow per Deployment
+                       +-- many Deployments (one per model x gpu_count combination)
 ```
 
 An Experiment is not a Workflow. One experiment fans out to many Deployments;
@@ -113,7 +113,7 @@ each Deployment is exactly one Argo Workflow running a live inference server.
 A single `gpu_count: [1,2,4,8]` configuration produces four workflows.
 Each workflow has multiple Runs based on the Scenarios and the RPS_VALUES
 
-**Status lifecycle:** `CREATED → SUBMITTED / PARTIALLY_SUBMITTED → RUNNING → COMPLETED / PARTIALLY_FAILED / FAILED / CANCELLED`.
+**Status lifecycle:** `CREATED -> SUBMITTED / PARTIALLY_SUBMITTED -> RUNNING -> COMPLETED / PARTIALLY_FAILED / FAILED / CANCELLED`.
 Experiment status is derived only after every Deployment's Runs are terminal.
 
 ### External Integrations
@@ -149,20 +149,20 @@ Publication and consumption follow separate paths:
 ```text
 Publication:
 Internal JBenchmark PostgreSQL
-  │  Selected results
-  ▼
+  |  Selected results
+  v
 Internal api_server release/promotion process
-  │  Finalized release changes
-  ▼
+  |  Finalized release changes
+  v
 External database
 
 Consumption:
 AI Hub and other external API consumers
-  │  REST/HTTP
-  ▼
+  |  REST/HTTP
+  v
 External API
-  │  Read released data
-  ▼
+  |  Read released data
+  v
 External database
 ```
 
@@ -216,12 +216,12 @@ integration is expected to bypass this boundary and write directly to PostgreSQL
 
 ```text
 Internal control-plane consumers
-        │ REST/HTTP
-        ▼
-    api_server ────── internal service calls / Argo events ──────► worker services
-        │                                                         │
-        │ SQLAlchemy DAL                                          │ SQLAlchemy DAL
-        ▼                                                         ▼
+        | REST/HTTP
+        v
+    api_server ------ internal service calls / Argo events ------> worker services
+        |                                                         |
+        | SQLAlchemy DAL                                          | SQLAlchemy DAL
+        v                                                         v
                          JBenchmark PostgreSQL
 ```
 
@@ -248,7 +248,7 @@ release transformations while preserving the external data contract.
 
 - Treat Model Packaging & Validation as a AIPCC platform component that provides data for internal platform consumers.
   Absence from the generated component inventory does not indicate
-  unclear ownership or unshipped status — it reflects a pipeline discovery gap,
+  unclear ownership or unshipped status - it reflects a pipeline discovery gap,
   not a product gap.
 - Feasibility reviewers must not flag Jounce/JBenchmark ownership as unclear; it
   is owned and maintained by the Model Validation team within AIPCC.
