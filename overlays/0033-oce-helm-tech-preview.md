@@ -48,10 +48,9 @@ package, or DataScienceCluster component is in scope for the Tech Preview.
 
 ## Context
 
-Delivery workgroup decision (November 2026) confirmed standalone Helm for
-the TP. Engineering assessment: "Delivering OpenClaw Enterprise as a
-Technology Preview on Red Hat OpenShift AI" (2026-11-24),
-gist.github.com/atheo89/7b5726246d3b05348e3b6dbdbf954094. The downstream
-install guide lives at `deploy/rhoai` in red-hat-data-services/openclaw-enterprise.
-OCE has no component architecture file in this repository yet; onboarding
-it is tracked as a separate issue.
+The OCE delivery workgroup confirmed standalone Helm as the Tech
+Preview install method in November 2026; the decision and its evidence
+are recorded in RHAISTRAT-2963. The downstream install guide lives at
+`deploy/rhoai` in red-hat-data-services/openclaw-enterprise. OCE has no
+component architecture file in this repository yet; onboarding it is
+tracked as a separate issue.
