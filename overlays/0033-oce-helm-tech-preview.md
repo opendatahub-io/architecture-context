@@ -26,9 +26,10 @@ For the RHOAI 3.7 Tech Preview, the OCE delivery workgroup selected a
 Helm-based install from Red Hat-built images. The previously proposed
 `openclaw-enterprise-operator` (root and module layers) and the
 rhods-operator `DataScienceCluster` component integration are dropped. This
-follows the OpenShell 3.6 Tech Preview precedent recorded in overlay 0015:
-a separately installed TP under the RHOAI/RHAIE entitlement, with pinned
-Helm charts, and no OLM package or DSC toggle.
+follows the OpenShell 3.6 Tech Preview delivery decision (RHOAIENG-94473
+and RHOAIENG-94467, closed Won't Do for the operator paths): a separately
+installed TP under the RHOAI/RHAIE entitlement, with pinned Helm charts,
+and no OLM package or DSC toggle.
 
 OCE images build through Konflux (RHAI-19461); the controller and runtime
 push checks are currently failing and are blocking work. PostgreSQL is a
@@ -41,8 +42,14 @@ Strategies for OCE on RHOAI must specify Helm as the install method:
 chart-rendered SecurityContextConstraints, NetworkPolicies, and DNS
 configuration; pre-install preflight checks (including a clear failure on a
 missing PostgreSQL prerequisite) instead of DataScienceCluster status
-conditions; image digest overrides for mirrored registries and oc-mirror
-for disconnected installation; and `helm upgrade` plus embedded migration
+conditions. Because OCE installs standalone and is not a
+DataScienceCluster component, overlay 0008's platform-CR surfacing does
+not apply: a missing PostgreSQL is reported by the installer preflight
+at install time, and a PostgreSQL that is lost after install is
+surfaced by OCE's own readiness and health reporting, not by a DSC or
+DSCI condition. Strategies must also specify image digest overrides for
+mirrored registries and oc-mirror for disconnected installation; and
+`helm upgrade` plus embedded migration
 jobs for upgrades between TP drops. No OCE CRD, ClusterServiceVersion, OLM
 package, or DataScienceCluster component is in scope for the Tech Preview.
 
