@@ -18,7 +18,7 @@ author: mpk
 ## Fact
 
 OpenClaw Enterprise (OCE) is the agent control plane that manages OpenClaw
-agents — the deployment-tier recipes documented in `agentic-starter-kits` —
+agents -- the deployment-tier recipes documented in `agentic-starter-kits` --
 in OpenShell sandboxes. OCE is a standalone service (HTTP API, worker,
 PostgreSQL state), not a Kubernetes operator.
 
@@ -32,7 +32,7 @@ Helm charts, and no OLM package or DSC toggle.
 
 OCE images build through Konflux (RHAI-19461); the controller and runtime
 push checks are currently failing and are blocking work. PostgreSQL is a
-documented administrator-managed prerequisite — overlay 0008 forbids
+documented administrator-managed prerequisite -- overlay 0008 forbids
 auto-installing external operator dependencies.
 
 ## Impact on Strategies
