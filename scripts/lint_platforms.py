@@ -139,7 +139,7 @@ def _check_extra_repos(value, errors):
                 f" got {type(entry).__name__}"
             )
             continue
-        unknown = set(entry.keys()) - allowed
+        unknown = {str(k) for k in entry} - allowed
         if unknown:
             errors.append(
                 f"'extra_repos[{i}]': unrecognized keys:"
@@ -161,7 +161,9 @@ def _check_extra_repos(value, errors):
                 )
         if "name_prefix" in entry:
             prefix = entry["name_prefix"]
-            if "/" in prefix or "\\" in prefix or ".." in prefix:
+            if isinstance(prefix, str) and (
+                "/" in prefix or "\\" in prefix or ".." in prefix
+            ):
                 errors.append(
                     f"'extra_repos[{i}].name_prefix' must be a safe name prefix"
                 )
@@ -264,7 +266,7 @@ def _check_repo_branch_policies(value, errors):
                 f"'{label}' must be a mapping, got {type(entry).__name__}"
             )
             continue
-        unknown = set(entry) - {"org", "require_branch_regex"}
+        unknown = {str(k) for k in entry} - {"org", "require_branch_regex"}
         if unknown:
             errors.append(
                 f"'{label}' has unrecognized keys: "
@@ -299,7 +301,7 @@ def _check_sync_config(value, errors):
         )
         return
     allowed = {"org", "repo", "branch", "protocol", "upstream_map"}
-    unknown = set(value.keys()) - allowed
+    unknown = {str(k) for k in value} - allowed
     if unknown:
         errors.append(
             f"'sync_config': unrecognized keys:"
@@ -344,7 +346,7 @@ def validate_platform(name: str, config: dict) -> list[str]:
         errors.append("platform value must be a mapping")
         return errors
 
-    unknown = set(config.keys()) - KNOWN_KEYS
+    unknown = {str(k) for k in config} - KNOWN_KEYS
     if unknown:
         errors.append(
             f"unrecognized keys: {', '.join(sorted(unknown))}"
@@ -510,8 +512,12 @@ def main() -> int:
         return 1
 
     total_errors = 0
+    for k in data:
+        if not isinstance(k, str):
+            print(f"platform name must be a string: {k!r}")
+            total_errors += 1
     platforms = sorted(
-        k for k in data if not k.startswith("_")
+        k for k in data if isinstance(k, str) and not k.startswith("_")
     )
 
     for name in platforms:

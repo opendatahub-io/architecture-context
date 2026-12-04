@@ -26,11 +26,12 @@ REQUIRED_SECTIONS = ["Fact", "Impact on Strategies", "Context"]
 def parse_frontmatter(text: str):
     if not text.startswith("---"):
         return None, text
-    end = text.find("---", 3)
-    if end == -1:
+    match = re.search(r"^---\s*$", text[3:], re.MULTILINE)
+    if match is None:
         return None, text
+    end = 3 + match.start()
     fm_text = text[3:end].strip()
-    body = text[end + 3 :].strip()
+    body = text[3 + match.end() :].strip()
     try:
         fm = yaml.safe_load(fm_text)
     except yaml.YAMLError:
@@ -95,7 +96,7 @@ def validate_overlay(path: Path) -> list[str]:
             errors.append(f"'{field}' is required and must be a string")
 
     status = fm.get("status")
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         errors.append(
             f"status must be 'active' or 'superseded', "
             f"got '{status}'"
