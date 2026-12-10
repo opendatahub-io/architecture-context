@@ -1,0 +1,136 @@
+ai4rag v0.28.0 (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/ai4rag.md
+Deployment type: Python library (PyPI). No container image, no Kubernetes manifests,
+no Services, no Ingress, no CRDs, no RBAC. ai4rag LISTENS ON NO PORTS.
+Runtime identity, NetworkPolicy, image and FIPS posture belong to the consuming
+pipeline-component image (pipelines-components AutoRAG) and its pipeline run pod.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  INBOUND                                                                      │
+│                                                                               │
+│  None. ai4rag exposes no network endpoints.                                   │
+│  It is invoked in-process by a Kubeflow / Data Science Pipelines step.        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  PIPELINE STEP POD  (user Data Science Project namespace)                     │
+│  - ServiceAccount: pipeline run SA (set by Data Science Pipelines)            │
+│  - Image: pipelines-components AutoRAG image (not built here)                 │
+│                                                                               │
+│  [Python process: ai4rag AI4RAGExperiment]                                    │
+│   - Inference thread pool (inference_max_threads, default 10)                 │
+│   - URL trust policy (ai4rag/utils/network.py):                               │
+│       allowed always : https, neo4j+s, bolt+s                                 │
+│       plaintext only : http, neo4j, bolt to loopback or *.cluster.local       │
+│       library never disables certificate verification on its own              │
+│   - Secrets read from env vars (Config.from_env())                            │
+│        │                                                                      │
+│        │ IPC pipes (no network)                                               │
+│        ▼                                                                      │
+│  [Extraction subprocess workers: Docling / RapidOCR / Whisper]                │
+│   - 1 BLAS/OMP thread per worker, bounded pool                                │
+│                                                                               │
+│  [Milvus Lite] embedded local file DB (no network)                            │
+│  [LocalEventHandler] writes pattern.json, evaluation_results.json,            │
+│                      conversations.json to local disk                         │
+│  [KFPEventHandler]   hands results to enclosing KFP component as artifacts    │
+│        │                                                                      │
+│        │ all traffic below is EGRESS initiated by ai4rag                      │
+│        ▼                                                                      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EGRESS DESTINATIONS                                                          │
+│                                                                               │
+│  [1] OpenShift AI MaaS / OpenAI-compatible endpoint  (MAAS_BASE_URL)          │
+│      Port: 443/TCP (URL-defined)                                              │
+│      Protocol: HTTPS (HTTP only for loopback / *.cluster.local)               │
+│      Encryption: TLS, verification always on                                  │
+│                  CA: certifi + MAAS_CA_BUNDLE / SSL_CERT_FILE /               │
+│                      mounted SSL_CERT_DIR/ca.crt                              │
+│      Auth: Bearer API key                                                     │
+│      Calls: GET /v1/models, POST /v1/embeddings, POST /v1/chat/completions    │
+│             (generation, Neo4j KG extraction, LLM-as-a-Judge / RAGAS)         │
+│                                                                               │
+│  [2] S3-compatible object storage  (AWS_S3_ENDPOINT; AWS S3 / ODF / MinIO)    │
+│      Port: 443/TCP (URL-defined)                                              │
+│      Protocol: HTTPS (HTTP only for loopback / *.cluster.local)               │
+│      Encryption: TLS, verified by default (AWS_CA_BUNDLE / ssl_cert_path)     │
+│      Auth: AWS access key / secret key (SigV4)                                │
+│      Calls: GET / LIST objects (documents, benchmark data)                    │
+│      RISK: create_s3_client(verify=False) accepted as explicit override       │
+│                                                                               │
+│  [3] Remote Milvus / Zilliz Cloud  (MILVUS_URI)                               │
+│      Port: URL-defined (Milvus default 19530/TCP)                             │
+│      Protocol: gRPC over HTTP(S) URI (URI must be http/https)                 │
+│      Encryption: TLS with server_pem_path (MILVUS_CA_CERT or system store     │
+│                  materialized to temp PEM, removed at exit)                   │
+│      Auth: optional token (MILVUS_TOKEN)                                      │
+│                                                                               │
+│  [4] PostgreSQL + pgvector  (PGVECTOR_HOST)                                   │
+│      Port: 5432/TCP (default)                                                 │
+│      Protocol: PostgreSQL wire (asyncpg pool)                                 │
+│      Encryption: non-local host       -> verify-full TLS (system trust)       │
+│                  explicit ca_cert     -> verified TLS (PGVECTOR_CA_CERT)      │
+│                  local / cluster.local, no ca_cert                            │
+│                                       -> asyncpg default: opportunistic,      │
+│                                          UNVERIFIED TLS (may be plaintext)    │
+│      Auth: username / password (PGVECTOR_PASSWORD) or trust/peer              │
+│                                                                               │
+│  [5] Neo4j (with APOC)  (NEO4J_URI)                                           │
+│      Port: 7687/TCP (Bolt, URI-defined)                                       │
+│      Protocol: Bolt (neo4j+s / bolt+s; plaintext only for local/cluster.local)│
+│      Encryption: TLS, built-in CA trust or TrustCustomCAs (NEO4J_CA_CERT);    │
+│                  +ssc (self-signed accept) URIs rejected                      │
+│      Auth: username / password (NEO4J_PASSWORD)                               │
+│                                                                               │
+│  [6] Hugging Face Hub  (huggingface.co)                                       │
+│      Port: 443/TCP   Protocol: HTTPS   Encryption: TLS                        │
+│      Auth: none (public, revision-pinned)                                     │
+│      Purpose: RapidOCR PP-OCRv4 bundle + openai/whisper-tiny                  │
+│      Only when connected and DOCLING_ARTIFACTS_PATH / HF_MODEL_DIR unset.     │
+│      Disconnected: pre-stage artifacts, set HF_HUB_OFFLINE=1                  │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+TRUST BOUNDARY NOTE
+- The *.cluster.local plaintext exemption assumes a trusted cluster network.
+  Under a hostile co-tenant this needs NetworkPolicy or a service mesh, which the
+  platform layer must provide (ai4rag does not).
+
+RBAC Summary:
+- ClusterRoles / Roles / RoleBindings: NONE. The library makes no Kubernetes API calls.
+- Effective identity: the pipeline run's ServiceAccount (Data Science Pipelines).
+- Authorization is enforced by the remote services (MaaS gateway, S3, databases).
+
+Authentication & Authorization (outbound only):
+- MaaS / OpenAI API : Bearer API key     -> enforced by MaaS gateway
+- S3                : AWS SigV4 keys     -> enforced by S3 service
+- Milvus/pgvector/Neo4j : token or user+password -> enforced by database server
+
+Service Mesh Configuration:
+- None defined by ai4rag. Any mTLS / AuthorizationPolicy comes from the pipeline
+  namespace configuration.
+
+Secrets (all provisioned by pipeline runtime / user, no auto-rotation):
+- AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (env var, typically from a K8s Secret /
+  data connection) - S3 credentials
+- MaaS API key (create_maas_client api_key arg / env var) - Bearer token
+- MILVUS_TOKEN (env var) - Milvus auth token
+- PGVECTOR_PASSWORD (env var) - PostgreSQL password
+- NEO4J_PASSWORD (env var, required by Neo4jConfig.from_env) - Neo4j password
+- MAAS_CA_BUNDLE, AWS_CA_BUNDLE (path); MILVUS_CA_CERT, PGVECTOR_CA_CERT,
+  NEO4J_CA_CERT (inline PEM) - private / self-signed CA trust anchors
+  (pipeline runtime / OpenShift trusted CA bundle)
+
+Crypto / FIPS:
+- TLS: Python stdlib ssl (OpenSSL) via ssl.create_default_context(); httpx (MaaS),
+  botocore (S3), pymilvus, asyncpg, neo4j driver. No min/max TLS version or
+  cipher list set (library defaults).
+- Hashes: SHA-256 for chunk / document IDs only (non-security).
+- No JWT library, no direct cryptography / pycryptodome use.
+- No explicit FIPS opt-in. FIPS posture is inherited from the host image OpenSSL.
+- Build: pure-Python sdist/wheel to PyPI via manual GitHub Actions workflow (OIDC
+  trusted publishing). No Konflux, no Hermeto prefetch, no RPM lock. uv.lock is
+  dev/CI only.
+
+Multi-Tenancy:
+- No tenant concept. Isolation = pipeline run namespace + SA + credentials.
+- Collections/tables named ai4rag_<UTC timestamp>_<8 random chars> (secrets module):
+  avoids collisions, NOT an access boundary. Tenants sharing a vector DB with the
+  same credentials can read each other's collections.

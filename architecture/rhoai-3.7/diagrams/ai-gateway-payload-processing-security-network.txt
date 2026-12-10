@@ -1,0 +1,116 @@
+ai-gateway-payload-processing (IPP) - Security Network Diagram
+Source: architecture/rhoai-3.7/ai-gateway-payload-processing.md (commit cedc788, branch rhoai-3.7)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Client]                                                                    │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (Gateway listener)                                 │
+│         │ Auth: MaaS token / API key (enforced by Kuadrant/Authorino)        │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS - Namespace: openshift-ingress                                      │
+│                                                                              │
+│  [MaaS Gateway Envoy - maas-default-gateway]                                 │
+│  - HTTPRoutes per ExternalModel (path prefix /{ns}/{model}, 300s timeout)    │
+│  - Filter order: Kuadrant/Authorino WASM  →  IPP ext_proc (INSERT_AFTER)     │
+│         │                                                                    │
+│         │ Port: 9004/TCP                                                     │
+│         │ Protocol: gRPC (HTTP/2) envoy.service.ext_proc.v3.ExternalProcessor│
+│         │ Encryption: Optional TLS 1.2+ (--secure-serving, self-signed)      │
+│         │ Auth: NONE  (relies on network reachability only)                  │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - Gateway (release) namespace                              │
+│                                                                              │
+│  [IPP Pod - /bbr]                                                            │
+│  - ServiceAccount: payload-processing-<release>                              │
+│  - Image: quay.io/rhoai/odh-ai-gateway-payload-processing-rhel10             │
+│  - USER 1001; CGO + GOEXPERIMENT=strictfipsruntime; UBI 10 minimal           │
+│  - 9004/TCP gRPC ext_proc     (optional TLS, no auth)                        │
+│  - 9005/TCP gRPC health       (plaintext, no auth)                           │
+│  - metrics port  HTTP /metrics, /debug/pprof (pprof only if --enable-pprof)  │
+│      auth: TokenReview/SubjectAccessReview when --metrics-endpoint-auth      │
+│  - gRPC max recv message: 32 MiB (GRPC_MAX_RECV_MSG_SIZE)                    │
+│  - Controllers run in every replica (no leader election)                     │
+│         │                               │                                    │
+│         │ Port: 6443/TCP                │ (returns mutated headers to Envoy, │
+│         │ Protocol: HTTPS               │  incl. injected provider creds)    │
+│         │ Encryption: TLS 1.2+          │                                    │
+│         │ Auth: ServiceAccount token    │                                    │
+│         ▼                               ▼                                    │
+│  [Kubernetes API]                [Envoy egress to provider]                  │
+│  - Watch ExternalProvider/       - Port: 443/TCP (annotation-overridable)    │
+│    ExternalModel, labeled        - Protocol: HTTPS                           │
+│    Secrets                       - Encryption: TLS originated by Istio       │
+│  - CRUD Services, HTTPRoutes,      DestinationRule SIMPLE                    │
+│    ServiceEntries,                 (DISABLE only allowed with no auth)       │
+│    DestinationRules              - Auth: API key / AWS SigV4 / GCP OAuth2    │
+│                                    bearer (injected by apikey-injection)     │
+│                                         │                                    │
+├─────────────────────────────────────────┼────────────────────────────────────┤
+│  EXTERNAL SERVICES (Egress)             ▼                                    │
+│                                                                              │
+│  [Model Providers] OpenAI, Anthropic, Azure OpenAI, AWS Bedrock,             │
+│                    Vertex AI, remote RHOAI/ODH MaaS                          │
+│  - Registered via ServiceEntry (MESH_EXTERNAL, DNS) + ExternalName Service   │
+│  - Traffic is sent by Envoy, not by the IPP pod                              │
+│                                                                              │
+│  [oauth2.googleapis.com]  (from IPP pod)                                     │
+│  - Port: 443/TCP  HTTPS  TLS (Go default)  Auth: service-account JWT (RS256) │
+│  - Purpose: Vertex AI access token minting (scope cloud-platform), cached    │
+│                                                                              │
+│  [NeMo Guardrails] (optional plugin, from IPP pod)                           │
+│  - Port: configured  HTTPS only  TLS 1.2+ enforced  Auth: none               │
+│                                                                              │
+│  [External metering API] (optional plugin, from IPP pod)                     │
+│  - Port: configured  HTTP or HTTPS (scheme NOT enforced)  Auth: none         │
+│  - 5s default timeout; failOpen configurable                                 │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Cross-cluster (hub mode):
+- X-Origin-Cluster captured by maas-headers-guard; if equal to CLUSTER_NAME → HTTP 403
+  (loop detection disabled when CLUSTER_NAME unset). Re-injected only on remote-MaaS hops.
+
+Header hygiene (maas-headers-guard):
+- Strips x-maas-*, X-Origin-Cluster, routing headers, client `authorization` and `x-api-key`
+  before provider credentials are injected.
+
+RBAC Summary:
+- ClusterRole (multiNamespace=true, default) / Role (multiNamespace=false):
+  <release>-externalmodels-reader
+  - "" secrets                                         : get, list, watch   (cluster-wide by default!)
+  - maas.opendatahub.io externalmodels                 : get, list, watch
+  - inference.opendatahub.io externalproviders,
+    externalmodels                                     : get, list, watch, create, update
+  - inference.opendatahub.io */status                  : get, update, patch
+  - inference.opendatahub.io */finalizers              : update
+  - "" services                                        : get, list, watch, create, update, delete
+  - gateway.networking.k8s.io httproutes               : get, list, watch, create, update, delete
+  - networking.istio.io serviceentries,
+    destinationrules                                   : get, list, watch, create, update, delete
+- Binding: <release>-externalmodels-reader → SA payload-processing-<release>
+
+Service Mesh Configuration (created per ExternalProvider, in tenant namespace):
+- ServiceEntry: MESH_EXTERNAL, resolution DNS, host = spec.endpoint
+- DestinationRule: TLS SIMPLE (default) or DISABLE (annotation inference.opendatahub.io/tls="false";
+  rejected if any auth type is set - ValidateConnectionSecurity)
+- ExternalName Service → spec.endpoint, port 443 (inference.opendatahub.io/port)
+- Generated objects labeled app.kubernetes.io/managed-by=ipp-external-provider-reconciler
+- No NetworkPolicy, PeerAuthentication or AuthorizationPolicy shipped for port 9004
+
+Secrets:
+- <ExternalProvider.spec.auth.secretRef> (Opaque, label inference.llm-d.ai/ipp-managed=true)
+  - Keys: api-key | aws-access-key-id, aws-secret-access-key, aws-session-token | GCP SA JSON
+  - Same namespace as ExternalProvider; provisioned manually; no auto-rotation (informer picks up changes)
+- ext_proc server certificate: in-memory, self-signed RSA-4096, 10-year validity,
+  regenerated on restart (only with --secure-serving)
+
+Key Risks:
+- Port 9004 unauthenticated: any in-cluster client able to reach it may obtain injected
+  provider credentials in mutated headers. Mitigation must come from NetworkPolicy/mesh authz.
+- Cluster-wide Secret read by default; label filtering is application-enforced only.
+- All tenants' provider credentials reside in one process's memory.

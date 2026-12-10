@@ -1,0 +1,105 @@
+vllm-orchestrator-gateway - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/vllm-orchestrator-gateway.md
+Repo: red-hat-data-services/vllm-orchestrator-gateway @ 8004ffb (rhoai-3.7)
+NOTE: The repo has no Kubernetes manifests. Service, Route, NetworkPolicy and
+      the sidecar pod topology are owned by the deploying operator (inferred).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / CLUSTER CLIENTS (Untrusted)                                 │
+│                                                                         │
+│  [Client - OpenAI-compatible SDK]                                       │
+│         │                                                               │
+│         │ Port: 443/TCP (typical, edge-defined)                         │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS terminated at edge (not in repo)              │
+│         │ Auth: Bearer token (validated at edge/orchestrator, if any)   │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EDGE (owned by deploying operator - NOT defined in this repo)          │
+│                                                                         │
+│  [Route / kube-rbac-proxy / service mesh]                               │
+│  - TLS termination and authentication expected here                     │
+│         │                                                               │
+│         │ Port: 8090/TCP (HTTP_PORT, bind HOST=0.0.0.0)                 │
+│         │ Protocol: HTTP/1.1 (JSON, or SSE when "stream": true)         │
+│         │ Encryption: NONE (plaintext, no server TLS)                   │
+│         │ Auth: NONE in gateway; Authorization header passed through    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  ORCHESTRATOR POD (inferred sidecar topology)                           │
+│                                                                         │
+│  [vllm-orchestrator-gateway]                                            │
+│  - Image: rhoai/odh-trustyai-vllm-orchestrator-gateway-rhel9            │
+│  - Runtime: ubi9/ubi-minimal-pqc (digest-pinned), system OpenSSL        │
+│  - Endpoints: POST /{route.name}/v1/chat/completions (one per route)    │
+│    Sample routes: /pii (regex-language email/SSN + fallback),           │
+│                   /passthrough (no detectors)                           │
+│  - No health/readiness/metrics endpoints (TCP probes only)              │
+│  - Config: GATEWAY_CONFIG (default /app/config/config.yaml), static     │
+│  - Logging: hard-coded DEBUG; logs payloads, responses, all headers     │
+│    INCLUDING Authorization bearer tokens                                │
+│         │                                                               │
+│         │ Port: orchestrator.port - 8032/TCP code default,              │
+│         │       8085/TCP sample config, omitted if null                 │
+│         │ Host: orchestrator.host (default localhost)                   │
+│         │ Path: POST /api/v2/chat/completions-detection                 │
+│         │ Protocol: HTTPS if tls.crt+tls.key mounted, else HTTP         │
+│         │ Encryption: mTLS (OpenSSL, library/crypto-policy defaults)    │
+│         │             OR plaintext (silent fallback, warning log only)  │
+│         │ Server verify: system trust + /etc/tls/ca/service-ca.crt;     │
+│         │   hostname verification DISABLED when host=localhost and      │
+│         │   custom CA loaded                                            │
+│         │ Auth: forwarded Authorization + X-Forwarded-*;                │
+│         │       mTLS client cert (in-memory PKCS#12, empty password)    │
+│         │ Timeouts/retries: none (default reqwest client)               │
+│         ▼                                                               │
+│  [FMS Guardrails Orchestrator]                                          │
+│  - Enforcement point for forwarded credentials                          │
+│         │                                                               │
+│         │ Port/Protocol/Encryption/Auth: orchestrator-defined           │
+│         │ (HTTP/gRPC)                                                   │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  ORCHESTRATOR BACKENDS (orchestrator-owned)                             │
+│                                                                         │
+│  [Detector services]  e.g. guardrails-regex-detector                    │
+│  [vLLM / OpenAI-compatible model server]  generation backend            │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. No ServiceAccount, Role, ClusterRole or bindings in the repo.
+- The gateway does not call the Kubernetes API.
+
+Service Mesh Configuration:
+- None defined in repo (no PeerAuthentication / AuthorizationPolicy).
+
+Authentication & Authorization:
+- /{route}/v1/chat/completions (POST): no authn in gateway; Authorization
+  forwarded unchanged. Enforcement: external proxy and/or orchestrator.
+- Route policy: fixed detector set per route; client-supplied "detectors"
+  is overwritten. Only /api/v2/chat/completions-detection is reachable.
+  This guarantee is VOID if clients can reach the orchestrator port directly.
+- Gateway -> Orchestrator: optional mTLS client cert + forwarded Authorization.
+
+Secrets / Mounted Credentials (read once at startup, restart to rotate):
+- /etc/tls/private/tls.crt, tls.key (kubernetes.io/tls, expected)
+  - mTLS client identity; presence switches scheme to HTTPS
+  - Provisioned by deploying operator, likely OpenShift service-ca (inferred)
+- /etc/tls/ca/service-ca.crt (CA bundle, expected)
+  - Extra trust anchor for orchestrator serving cert
+  - OpenShift service-ca bundle injection (inferred)
+
+Security Findings:
+1. Plaintext inbound listener on 0.0.0.0:8090; relies on external TLS.
+2. Silent downgrade to HTTP toward orchestrator if cert/key missing.
+3. danger_accept_invalid_hostnames(true) for localhost with custom CA.
+4. DEBUG logging of prompts, outputs and Authorization tokens.
+5. Streaming fallback is best-effort: earlier chunks already delivered,
+   stream not terminated after a detection.
+6. No outbound timeouts; unwrap/expect panics on malformed bodies or
+   unexpected orchestrator JSON (per-request task abort).
+7. Error SSE chunks built with unescaped format! (may emit invalid JSON).
+
+FIPS Notes:
+- Dynamic link to system libssl/libcrypto (no vendored OpenSSL, no rustls).
+- No TLS min version or cipher list set; RHEL crypto-policy defaults apply.

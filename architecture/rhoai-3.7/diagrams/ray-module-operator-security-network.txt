@@ -1,0 +1,170 @@
+ray-module-operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/ray-module-operator.md
+Repo:   red-hat-data-services/ray-module-operator @ a921b29 (rhoai-3.7), KubeRay operand 1.7.1
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER ACTORS (all traffic goes through kube-apiserver)                    │
+│                                                                              │
+│  [Platform Operator (rhods-operator)]  [Cluster Admin]  [User / Workbench]   │
+│         │ creates/patches Ray/default-ray, odh-ray-config, sets Removed      │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+            │
+│         │ Auth: ServiceAccount token / User token                            │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [kube-apiserver]                                                            │
+│  - Port: 6443/TCP HTTPS, TLS 1.2+                                            │
+│  - AuthN: ServiceAccount/User tokens; AuthZ: RBAC                            │
+│  - Holds config.openshift.io/v1 APIServer "cluster" (TLS security profile)   │
+│         ▲                                    │                               │
+│         │ Port: 6443/TCP                     │ Port: 443/TCP → 9443/TCP      │
+│         │ Protocol: HTTPS (REST + watch)     │ Protocol: HTTPS               │
+│         │ Encryption: TLS 1.2+               │   (AdmissionReview)           │
+│         │ Auth: SA token                     │ Encryption: TLS, cert-manager │
+│         │   (ray-module-operator-            │   self-signed; CA bundle      │
+│         │    controller-manager)             │   injected from serving-cert  │
+│         │ Ops: watch Ray/ConfigMap/APIServer,│ GVK: ray.io/v1 RayCluster     │
+│         │   SSA apply operands, read status, │   CREATE/UPDATE               │
+│         │   patch Ray.status, GC, finalizer, │ failurePolicy: Fail           │
+│         │   TokenReview/SAR                  │                               │
+│         │                                    ▼                               │
+├─────────┼────────────────────────────────────┼───────────────────────────────┤
+│  OPERATOR NAMESPACE                          │  APPLICATIONS NAMESPACE       │
+│  (opendatahub in config/openshift;           │  (Ray.spec.                   │
+│                                              │   applicationsNamespace,      │
+│   replaced by the platform operator)         │   immutable once set)         │
+│                                              │                               │
+│  [ray-module-operator-controller-manager]    │  [kuberay-webhook-service]    │
+│  - Deployment, 1 replica, leader election    │  - ClusterIP 443/TCP → 9443   │
+│  - SA: ray-module-operator-controller-manager│         │                     │
+│  - Image: quay.io/rhoai/                     │         ▼                     │
+│      odh-ray-module-operator-rhel10          │  [kuberay-operator pod]       │
+│  - Read-only rootfs, random UID              │  - SA: kuberay-operator       │
+│    (/tmp emptyDir)                           │                               │
+│  - Probes: 8081/TCP HTTP /healthz /readyz    │  - SCC: run-as-ray-user       │
+│      (no auth, by design)                    │      (UID 1000)               │
+│  - Metrics: 8443/TCP HTTPS /metrics          │  - Webhooks: 9443/TCP HTTPS   │
+│      (disabled by default: bind addr "0";    │  - Metrics:  8443/TCP HTTPS   │
+│       enabled by config/default patch)       │      (service-ca cert         │
+│  - TLS: OpenShift APIServer profile;         │       kuberay-operator-       │
+│      Intermediate fallback (TLS 1.2+ ECDHE   │       metrics-tls)            │
+│      AEAD); fails closed; HTTP/2 disabled;   │  - Probes:   8082/TCP         │
+│      restarts on profile change              │  - Feature gates:             │
+│  - No admission webhooks registered          │      RayClusterMTLS=true,     │
+│         ▲                                    │      RayClusterNetworkPolicy, │
+│         │                                    │      RayClusterPodMonitor     │
+│  [ray-module-operator-controller-manager-    │      (Ray.spec.podMonitor)    │
+│   metrics-service]                           │                               │
+│  - ClusterIP 8443/TCP → 8443                 │  [kuberay-operator Service]   │
+│         ▲                                    │  - ClusterIP 8443/TCP → 8443  │
+│         │                                    │         ▲                     │
+│         │ Port: 8443/TCP                     │         │ Port: 8443/TCP      │
+│         │ Protocol: HTTPS                    │         │ Protocol: HTTPS     │
+│         │ Encryption: TLS (cluster profile;  │         │ Encryption: TLS     │
+│         │   controller-runtime self-signed   │         │   (service-ca)      │
+│         │   unless --metrics-cert-path)      │         │ Auth: not-extracted │
+│         │ Auth: Bearer token → TokenReview + │         │                     │
+│         │   SubjectAccessReview (/metrics)   │         │                     │
+│         │                                    │  [NetworkPolicy (operand)]    │
+│         │                                    │  - 8443 from openshift-       │
+│         │                                    │    monitoring, openshift-user-│
+│         │                                    │    workload-monitoring,       │
+│         │                                    │    redhat-ods-monitoring      │
+│         │                                    │  - 8082, 9443: port-only allow│
+│         │                                    │    (any source)               │
+├─────────┼────────────────────────────────────┴─────────┼─────────────────────┤
+│  MONITORING                                            │                     │
+│  [Prometheus / User Workload Monitoring] ──────────────┘                     │
+│  (no NetworkPolicy on the module operator by default;                        │
+│   config/network-policy and config/prometheus not included)                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACES (tenant boundary = namespace)                               │
+│  [RayCluster / RayJob / RayService pods] - reconciled by kuberay-operator    │
+│  - Inter-node mTLS (RayClusterMTLS, cert-manager)                            │
+│  - Per-RayCluster NetworkPolicy (RayClusterNetworkPolicy)                    │
+│  - Dashboard via Gateway API HTTPRoute + kube-rbac-proxy sidecar (SAR)       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Egress (module operator):
+- Kubernetes API server only: 6443/TCP HTTPS, TLS 1.2+, SA token.
+- No other runtime egress. Manifests ship inside the image (/opt/manifests/kuberay).
+
+RBAC Summary:
+- ClusterRole: ray-module-operator-manager-role
+  (bound by ClusterRoleBinding ray-module-operator-manager-rolebinding
+   to SA ray-module-operator-controller-manager)
+  Broad by design: must hold every verb it grants to the KubeRay operand
+  (RBAC escalation prevention; no escalate/bind verbs). A compromise of this
+  pod is effectively cluster-admin-equivalent.
+  - core: secrets, pods, pods/proxy, services/proxy, pods/status, ...
+      create, delete, deletecollection, get, list, patch, update, watch (cluster-wide)
+  - core: configmaps, events, pvcs, serviceaccounts, services - full CRUD
+  - core: namespaces - get, list, watch
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations - CRUD
+  - apiextensions.k8s.io: customresourcedefinitions - create, get, list, patch, update, watch
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings - CRUD
+  - security.openshift.io: securitycontextconstraints - CRUD
+  - apps/deployments, batch/jobs, coordination/leases - CRUD
+  - cert-manager.io: certificates, issuers - CRUD; certificates/status - get, patch, update
+  - components.platform.opendatahub.io: rays, rays/status, rays/finalizers
+  - ray.io: rayclusters, rayjobs, rayservices, raycronjobs (+status, finalizers)
+  - gateway.networking.k8s.io: gateways, httproutes, referencegrants - CRUD
+  - networking.k8s.io / extensions: ingresses, ingressclasses, networkpolicies - CRUD
+  - route.openshift.io: routes - CRUD
+  - monitoring.coreos.com: podmonitors - create, delete, get, list, update, watch
+  - config.openshift.io: apiservers - get, list, watch
+  - operator.openshift.io: kubeapiservers(/status) - get, list, watch
+  - discovery.k8s.io: endpointslices - get, list, watch
+  - authentication/authorization: tokenreviews, subjectaccessreviews - create
+- ClusterRole: ray-module-operator-metrics-auth-role (tokenreviews, SARs - create)
+- ClusterRole: ray-module-operator-metrics-reader (nonResourceURL /metrics - get)
+- ClusterRoles: ray-module-operator-ray-admin/editor/viewer-role (rays)
+- ClusterRole: ray (created by controller, no ownerRef; bound by Workbenches
+  to Notebook SAs in user namespaces)
+  - ray.io: rayjobs - get, list, create, patch, delete
+  - ray.io: rayjobs/status, rayclusters, rayclusters/status - get, list
+  - core: secrets - create   (any binding grants Secret creation in scope)
+- Operand: ClusterRole kuberay-operator -> SA kuberay-operator
+  (NOTE: no monitoring.coreos.com/podmonitors although RayClusterPodMonitor
+   gate is injected - RBAC gap, RHAI-23212 ordering)
+- Operand: kuberay-operator-gateway-api, kuberay-operator-configmap,
+  kuberay-tls-profile-role (apiservers get/list/watch)
+  (subjects hard-code redhat-ods-applications / opendatahub namespace)
+- Leader election Roles: ray-module-operator-leader-election-role,
+  kuberay-operator-leader-election
+
+Admission Webhooks (deployed operand, none registered by module):
+- mraycluster.kb.io  Mutating   ray.io/v1 RayCluster CREATE,UPDATE  failurePolicy: Fail
+- vraycluster.kb.io  Validating ray.io/v1 RayCluster CREATE,UPDATE  failurePolicy: Fail
+  Served by kuberay-webhook-service 443 → 9443; RayCluster writes blocked while
+  kuberay-operator is unavailable.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy. Ray inter-node mTLS is
+  provided by KubeRay (RayClusterMTLS feature gate) using cert-manager.
+
+Secrets:
+- kuberay-webhook-server-cert (kubernetes.io/tls) - KubeRay webhook serving cert;
+  cert-manager self-signed Issuer selfsigned-issuer / Certificate serving-cert; auto-rotated
+- kuberay-operator-metrics-tls (kubernetes.io/tls) - KubeRay operand metrics;
+  OpenShift service-ca; auto-rotated
+- metrics-server-cert (kubernetes.io/tls) - optional module metrics cert via
+  cert-manager; not enabled by default
+- (in-memory) controller-runtime self-signed metrics cert when
+  --metrics-cert-path is unset; regenerated on restart
+- The module reads no Secrets itself but holds cluster-wide Secret CRUD.
+
+FIPS / Crypto:
+- Build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, UBI 10 ubi-minimal:10.2 (digest-pinned)
+- Runtime: Go stdlib crypto/tls only; no InsecureSkipVerify in source.
+  Scaffold ServiceMonitor (config/prometheus) uses insecureSkipVerify: true,
+  not deployed by default.
+
+Notable Risks:
+- Cluster-admin-equivalent module SA (see RBAC).
+- KubeRay pod ports 8082 and 9443 open to any source (NetworkPolicy compromise).
+- With --metrics-secure=false, /metrics becomes plain HTTP with no auth.
+- SCC run-as-ray-user applied by two appliers (install bundle + operand overlay).
+- RHOAI manifest snapshot carries the ODH default KubeRay image; relies on the
+  platform injecting RELATED_IMAGE_ODH_KUBERAY_OPERATOR_CONTROLLER_IMAGE.

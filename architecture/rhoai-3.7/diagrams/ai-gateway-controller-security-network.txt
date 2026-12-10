@@ -1,0 +1,177 @@
+ai-gateway-controller - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/ai-gateway-controller.md  (commit 4135a70, branch rhoai-3.7)
+
+NOTE: The controller itself carries NO request traffic. It renders and server-side-applies
+Kubernetes / Istio / Gateway API objects. The request path below is the dataplane it configures.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [API Client]                         [Browser (consumer portal)]            │
+│        │                                     │                               │
+│        │ Port: 443/TCP                       │ Port: 443/TCP                 │
+│        │ Protocol: HTTPS                     │ Protocol: HTTPS               │
+│        │ Encryption: TLS (Gateway listener)  │ Encryption: TLS               │
+│        │ Auth: MaaS API key / Bearer         │ Auth: OIDC session cookie     │
+│        ▼                                     ▼                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS - tenant Gateway namespace (default: openshift-ingress)             │
+│                                                                              │
+│  [MaaS Gateway Envoy - maas-default-gateway (or spec.gatewayRefs)]           │
+│  - Listener: 443/TCP HTTPS, TLS terminated at Gateway                        │
+│  - ExtProc filters inserted by controller EnvoyFilters,                      │
+│    failure_mode_allow: false (FAIL-CLOSED)                                   │
+│  - ExternalModel pre/post ExtProc disabled at vhost, re-enabled per          │
+│    controller-generated route only                                           │
+│        │                                                                     │
+│        │ (a) Pre-auth ExtProc                                                │
+│        │ Port: 9004/TCP  Protocol: gRPC/HTTP2                                │
+│        │ Encryption: TLS (service-ca payload-pre-processing-tls, SAN check)  │
+│        │ Auth: None - NetworkPolicy allows only Gateway pods                 │
+│        ▼                                                                     │
+│  [payload-pre-processing-{tenantID}]  strips caller X-Gateway-Model-Name,    │
+│                                       extracts model (json_body)             │
+│        │                                                                     │
+│        │ (b) Authorization                                                   │
+│        │ Port: 50051/TCP  Protocol: gRPC  Encryption: TLS/mTLS per Kuadrant  │
+│        │ Auth: MaaS AuthPolicy (maas-controller) via Authorino               │
+│        ▼                                                                     │
+│        │ (c) Post-auth ExtProc                                               │
+│        │ Port: 9004/TCP  Protocol: gRPC/HTTP2                                │
+│        │ Encryption: TLS (service-ca payload-processing-tls, SAN check)      │
+│        │ Auth: None - NetworkPolicy allows only Gateway pods                 │
+│        ▼                                                                     │
+│  [payload-processing-{tenantID}]  intelligent_route, credential_inject       │
+│  - Provider Secrets projected at /etc/praxis/credentials                     │
+│  - Strips caller credentials and internal x-maas-* headers                   │
+│  - Metrics 9090/TCP HTTP (Bearer, Praxis metrics_auth), health 50052         │
+│        │                                                                     │
+│        │ (d) Guardrails (only if AIGuardrail attached)                       │
+│        │ Port: 443/TCP (kube-rbac-proxy) or 80/TCP                           │
+│        │ Protocol: HTTPS (HTTP if unauthenticated)                           │
+│        │ Encryption: TLS (service-ca)                                        │
+│        │ Auth: Projected SA token -> kube-rbac-proxy SAR (get Service)       │
+│        ▼                                                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INTERNAL - NeMo infra namespace (odh-/redhat-ai-gateway-infra)              │
+│  [NeMo Guardrails Service]  POST /v1/checks                                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EGRESS from Gateway Envoy (provider hop)                                    │
+│                                                                              │
+│  Gateway -> ExternalName Service provider-<provider>[-hash12] + Istio        │
+│  ServiceEntry (model ns) + DestinationRule (Gateway ns, tls.mode SIMPLE)     │
+│        │ Port: 443/TCP (or endpoint port)                                    │
+│        │ Protocol: HTTPS                                                     │
+│        │ Encryption: TLS SIMPLE, SNI = provider host,                        │
+│        │             system roots or private CA (tls.credentialName SDS)     │
+│        │ Auth: API key / SigV4 / OAuth2 header injected by ExtProc           │
+│        ▼                                                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│  [External LLM Providers - OpenAI, Anthropic, Azure, Bedrock, Vertex, ...]   │
+│  [OIDC Issuer] <- portal proxy, 443/TCP HTTPS, TLS>=1.2                      │
+│                  (system trust + odh-trusted-ca-bundle), OIDC client creds   │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+CONSUMER PORTAL PATH (default AITenant, OIDC mode)
+──────────────────────────────────────────────────
+  Browser ──443/TCP HTTPS──> Gateway  /maas-portal
+     AuthPolicy maas-consumer-portal-session (Authorino + OPA rego)
+       Authorino ──4180/TCP HTTPS (service-ca)──> maas-consumer-portal-auth-proxy /oauth2/auth
+                                                  (forwarded cookie; iss/azp bound)
+     Unauthenticated -> 302 /oauth2/start
+  Browser ──443/TCP──> Gateway /oauth2/*  (AuthPolicy ...-oauth2-anonymous)
+       Gateway ──4180/TCP HTTPS, DestinationRule SIMPLE──> auth proxy
+       auth proxy ──443/TCP HTTPS TLS>=1.2──> OIDC issuer (client ID/secret)
+  Gateway ──8443/TCP HTTPS, TLS SIMPLE (service-ca)──> maas-portal Service
+       (dashboard ns, injected authorization, x-maas-identity, x-forwarded-id-token)
+  Portal proxy NetworkPolicy: ingress only from Gateway + Authorino (kuadrant-system)
+
+CONTROL PLANE
+─────────────
+  [ai-gateway-controller]  namespace: opendatahub, SA: ai-gateway-controller
+  - 1 replica, --leader-elect (lease ai-gateway-controller-leader.opendatahub.io)
+  - Restricted securityContext: non-root UID 1001, read-only FS, drop ALL, seccomp
+  - Egress:  Kubernetes API 6443/TCP HTTPS TLS1.2+, SA token
+             (watch, SSA apply under field owner ai-gateway-controller, pod logs)
+  - Ingress: 8443/TCP HTTPS /metrics  - TLS service-ca, Bearer TokenReview+SAR,
+                                        NetworkPolicy: openshift-monitoring /
+                                        redhat-ods-monitoring only
+             8081/TCP HTTP /healthz /readyz - no auth, NetworkPolicy open by port
+  - ExtProc -> Kubernetes API 443/6443 HTTPS (SA token) for metrics TokenReview/SAR
+
+METRICS
+───────
+  Prometheus ──8443/TCP HTTPS (service-ca), Bearer──> ai-gateway-controller-metrics
+  Prometheus/OTel ──9090/TCP HTTP (plaintext), Bearer──> payload-processing-metrics
+
+RBAC Summary:
+- ClusterRole: ai-gateway-controller-role  (bound by ClusterRoleBinding
+  ai-gateway-controller-rolebinding to SA opendatahub/ai-gateway-controller)
+  - maas.opendatahub.io: maastenantconfigs (get,list,watch,patch,update);
+    aitenants, externalmodels, maasmodelrefs, maassubscriptions (get,list,watch)
+  - core: configmaps, serviceaccounts, services (full CRUD+watch)
+  - core: secrets (create,delete,get,list,patch,watch)   <-- CLUSTER-WIDE
+  - core: pods (get,list), pods/log (get), namespaces (get,list,watch)
+  - apps: deployments (CRUD+watch); replicasets (get,list)
+  - autoscaling: horizontalpodautoscalers (CRUD+watch)
+  - networking.k8s.io: networkpolicies (CRUD+watch)
+  - networking.istio.io: destinationrules, envoyfilters, serviceentries (CRUD+watch)
+  - rbac.authorization.k8s.io: clusterrolebindings (CRUD+watch),
+    clusterroles (create,get,list,patch,update,watch),
+    roles, rolebindings (create,delete,get,list,patch,update)  <-- RBAC write
+  - monitoring.coreos.com: servicemonitors (CRUD+watch)
+  - inference.opendatahub.io: externalmodels, externalproviders (+status, finalizers)
+  - aigateway.opendatahub.io: aiguardrails (get,list,watch), aiguardrails/status
+  - trustyai.opendatahub.io: nemoguardrails (get,list,watch)
+  - dscinitialization.opendatahub.io: dscinitializations (get,list,watch)
+  - gateway.networking.k8s.io: httproutes, referencegrants (CRUD+watch); gateways (read)
+  - route.openshift.io: routes (get,list)
+  - kuadrant.io: authpolicies (CRUD+watch)
+  - authentication/authorization: tokenreviews, subjectaccessreviews (create)
+  - coordination.k8s.io: leases (CRUD+watch)
+  - nonResourceURL /metrics (get)
+  RISK: no resourceNames (hashed/dynamic names); label/name safeguards are
+        application-enforced. Pod compromise => cluster-wide secret r/w and
+        RBAC-binding capability.
+- Managed: payload-processing-metrics-auth (ClusterRole+CRB, SA payload-processing):
+  tokenreviews, subjectaccessreviews create
+- Managed: payload-processing-metrics-reader (CRB to prometheus-k8s): get /metrics
+- Managed: NeMo caller Role/RoleBinding in NeMo infra ns: get on the NeMo Service
+  for the tenant post-auth ExtProc SA
+
+Service Mesh / Gateway Configuration:
+- EnvoyFilters (Gateway workload selector): pre/post ExtProc insertion,
+  failure_mode_allow: false; 10 MiB + 64 KiB listener buffer; TLS cluster to
+  ExtProc with SAN match. Insertion points depend on Istio version
+  (<=1.25 "extenstions", 1.26-1.29 wasmplugin, >=1.30 trafficextension,
+  RHCL envoy.filters.http.wasm).
+- DestinationRules: provider egress tls.mode SIMPLE + SNI (+ optional private CA);
+  ExtProc TLS; portal backends SIMPLE.
+- ServiceEntry per provider (model namespace).
+- ReferenceGrant required for cross-namespace ExternalProvider (else RefNotPermitted).
+- Kuadrant AuthPolicies: maas-consumer-portal-session, maas-consumer-portal-oauth2-anonymous.
+
+NetworkPolicies:
+- Controller: 8443 from monitoring namespaces; 8081 open by port
+- ExtProc: 9004 from Gateway pods only; 9090 from monitoring
+- Portal proxy: Gateway + Authorino only
+- NeMo egress opened per callout
+- All controller-managed ExtProc NetworkPolicies omitted if --skip-network-policy
+
+Secrets:
+- ai-gateway-controller-metrics-tls (kubernetes.io/tls) - metrics cert, service-ca, auto-rotate (process reload)
+- payload-processing-tls / payload-pre-processing-tls (kubernetes.io/tls) - ExtProc gRPC certs,
+  service-ca; pods load at startup, restart needs Stakater Reloader (no-op if absent)
+- maas-consumer-portal-auth-proxy-tls (kubernetes.io/tls) - portal proxy cert, service-ca
+- maas-consumer-portal-auth-proxy-creds (Opaque) - OIDC client ID/secret + 32-byte cookie
+  secret (crypto/rand), built by controller; hash annotation rolls proxy
+- ExternalProvider auth.secretRef (Opaque) - provider API key / SigV4 / OAuth2, user-provided,
+  values never read by the controller
+- agc-cred-<hash12> (Opaque) - controller copies of cross-namespace credentials
+- tls.credentialName (+ -cacert) (Opaque) - private CA for provider TLS via Istio SDS
+
+FIPS / Crypto:
+- CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, UBI 10 minimal (digest-pinned)
+- No custom tls.Config (Go defaults on metrics); proxy --tls-min-version=TLS1.2
+- No MD5/SHA1/RC4, no InsecureSkipVerify

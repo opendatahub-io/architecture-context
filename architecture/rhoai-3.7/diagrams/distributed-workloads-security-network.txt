@@ -1,0 +1,140 @@
+DISTRIBUTED-WORKLOADS — SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/distributed-workloads.md (branch rhoai-3.7, b89c5fa)
+
+SCOPE NOTE: This repository ships container IMAGES only (odh-th-torch-{cpu,cuda,rocm}-py312).
+It defines no Services, Routes, CRDs, RBAC or NetworkPolicies. The Kubeflow Trainer controller
+and the Notebook controller create those resources and own the network topology below.
+Services, Routes and RoleBindings in examples/ and workshops/ are demo-only and listed
+separately at the end of this file.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User Browser]                                                              │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS                                                    │
+│         │ Auth: OpenShift OAuth                                              │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (platform-owned, outside this repo)                                 │
+│                                                                              │
+│  [Platform Gateway / Route]                                                  │
+│  - TLS terminated at ingress                                                 │
+│  - Per-user workbench access enforced by Notebook controller + gateway       │
+│         │                                                                    │
+│         │ Port: 8888/TCP                                                     │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: None (in-cluster)                                      │
+│         │ Auth: Platform-proxied                                             │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL — Namespace: {user data science project} (tenant boundary) │
+│                                                                              │
+│  [Workbench Pod]  (workbench mode: NOTEBOOK_ARGS set → JupyterLab)           │
+│  - Image: quay.io/rhoai/odh-th-torch-<accel>-py312-rhel9                     │
+│  - ServiceAccount: set by Notebook controller                                │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS (REST + Watch)                                     │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: User bearer token (Kubeflow SDK / Training Hub)              │
+│         ▼                                                                    │
+│  [Kubernetes API]  ──watch──▶  [Kubeflow Trainer controller]                 │
+│                                - metrics / health / status-server ports      │
+│                                - NetworkPolicy blocks cross-namespace        │
+│                                  ingress (validated by E2E tests)            │
+│                                - Follows cluster APIServer tlsSecurityProfile│
+│                                       │                                      │
+│                                       │ Creates JobSet pods (ServiceAccount) │
+│                                       │ Image digest-pinned (@sha256)        │
+│                                       │ Command overridden (runtime mode)    │
+│                                       ▼                                      │
+│  [TrainJob Launcher / Rank-0 Pod]                                            │
+│  - Image: odh-th-torch-<accel>-py312                                         │
+│  - mpirun/mpiexec → openshift-uid-exec.sh (registers arbitrary UID in        │
+│    group-writable /etc/passwd)                                               │
+│         │                                                                    │
+│         ├─▶ Port: 53/UDP   Protocol: DNS   Encryption: None   Auth: None     │
+│         │   → Cluster DNS (wait for MPI hostfile entries, 60 s timeout)      │
+│         │                                                                    │
+│         ├─▶ Port: 2222/TCP                                    (CPU, CUDA)    │
+│         │   Protocol: SSH                                                    │
+│         │   Encryption: SSH (host key NOT verified:                          │
+│         │     StrictHostKeyChecking=no, UserKnownHostsFile=/dev/null)        │
+│         │   Auth: Public key /home/mpiuser/.ssh/id_rsa                       │
+│         │                                                                    │
+│         └─▶ Port: dynamic                                                    │
+│             Protocol: TCP / RDMA (torch.distributed, NCCL, RCCL, Gloo, UCX)  │
+│             Encryption: NONE                                                 │
+│             Auth: NONE                                                       │
+│         ▼                                                                    │
+│  [TrainJob Worker Pods]                                                      │
+│  - sshd (mpiuser-sshd.conf): port 2222, public key only, no password /       │
+│    keyboard-interactive, no root login, no TCP/agent forwarding, no tunnels  │
+│  - ROCm image: no sshd / MPI layer                                           │
+│  - NetworkPolicy blocks cross-namespace ingress to TrainJob workload ports   │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (trust anchored to /etc/pki/tls/certs/ca-bundle.crt│
+│         │   — pip/certifi cacert.pem replaced, uv/uvx removed)               │
+│         │ Auth: User-supplied credentials                                    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (customer-controlled)                                     │
+│                                                                              │
+│  [S3-compatible storage]  model / dataset load, checkpoint upload            │
+│  [Hugging Face Hub]       model / dataset download                           │
+│  [MLflow]                 experiment tracking                                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Image Listening Ports:
+- 8888/TCP  JupyterLab (workbench mode only; inherited from Notebooks base)   all variants
+- 2222/TCP  sshd for OpenMPI worker launch                                   CPU, CUDA only
+
+RBAC Summary:
+- Shipped images define NO RBAC.
+- Pod ServiceAccounts are assigned by the Trainer / Notebook controllers.
+- Kubeflow SDK in the workbench acts with the user's token.
+- E2E tests create temporary Roles/ClusterRoles/bindings per test namespace
+  (tests/common/support/rbac.go) — test only.
+
+Service Mesh Configuration:
+- None defined by this component.
+
+Network Policies (owned by opendatahub-io/trainer, validated here):
+- Trainer controller metrics, health, status-server: ingress from other namespaces blocked
+- TrainJob workload ports: ingress from other namespaces blocked
+  (tests/trainer/trainer_network_policy_test.go)
+
+Secrets:
+- MPI SSH key pair (kubernetes.io/ssh-auth, expected) mounted at /home/mpiuser/.ssh/
+  - sshd host key + client identity for OpenMPI
+  - Provisioned by Kubeflow Trainer controller (MPI runtime), per TrainJob, no rotation
+- AWS_* / HF_TOKEN env vars — E2E tests only, from CI environment
+
+Crypto / FIPS Notes:
+- Python-only images; TLS via Python ssl / system OpenSSL (RHEL 9.8), no custom ciphers
+- cryptography 50.0.2 (OpenSSL-backed), pyjwt 2.15.1
+- TensorBoard Rust data server removed (non-FIPS bundled crypto)
+- uv/uvx removed (embedded webpki-roots with distrusted emSign CAs, CVE-2026-114406)
+- "FIPS compliance (best effort)"; native wheels (vLLM, torch, ...) not individually FIPS-verified
+
+Known Risks / Trade-offs:
+- Intra-TrainJob NCCL/RCCL/Gloo/UCX and OpenMPI traffic is unencrypted and unauthenticated
+- MPI SSH does not verify host keys (openshift-uid-exec.sh:67)
+- /etc/passwd is group-writable (chmod g=u) to support arbitrary OpenShift UIDs
+- Workbench → gateway hop is plain HTTP in-cluster (TLS terminated at ingress)
+- Test clients use InsecureSkipVerify (tests/trainer/trainer_metrics_test.go:47) — test only
+- requirements.txt pins have no --hash entries; ROCm build has no RPM lockfile
+- Trust model (SECURITY.md): loading untrusted models/artifacts is a customer decision
+
+DEMO-ONLY RESOURCES (examples/, workshops/ — NOT SHIPPED):
+- Services: minio-service (ClusterIP 9000,9090/TCP HTTP), minio (ClusterIP 9000,9001/TCP HTTP),
+            nfs-server (ClusterIP 2049/TCP, 111/UDP NFS/RPC) — no encryption
+- Routes:   minio-api / minio-ui, minio / minio-console — 443/TCP HTTPS, edge TLS
+- Secrets:  minio / minio-secret (Opaque) — hardcoded minio/minio123
+- RoleBindings: edit → SA stable-diffusion-nb (ns distributed);
+                system:openshift:scc:anyuid and :privileged → SA nfs-server-sa (ns nfs)

@@ -1,0 +1,96 @@
+OpenShell Dashboard (openshell-dashboard) - Security Network Diagram
+Source: architecture/rhoai-3.7/openshell-dashboard.md (branch rhoai-3.7, commit 801be96)
+Topology reflects the upstream Helm chart (deploy/helm/console). This repo has no
+RHOAI deployment manifests, so the RHOAI deployment must reproduce these guarantees.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [Browser]                                                              │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS (WSS for terminal)                            │
+│         │ Encryption: TLS (router / Gateway listener)                   │
+│         │ Auth: oauth2-proxy session cookie (Secure, HttpOnly, lax)     │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (namespace: openshift-ingress by default)                      │
+│                                                                         │
+│  [OpenShift Route "console"]  OR  [Gateway API HTTPRoute/Gateway]       │
+│  - Port: 443/TCP                                                        │
+│  - TLS: edge (default) or reencrypt; passthrough refused                │
+│  - HTTP → HTTPS redirect; 1-hour tunnel timeout (terminal/uploads)      │
+│         │                                                               │
+│         │ Port: 4180/TCP (Service "console", ClusterIP)                 │
+│         │ Protocol: HTTP (HTTPS when authProxy.tls.secretName set)      │
+│         │ Encryption: None by default; TLS for Route reencrypt          │
+│         │ Auth: Session cookie                                          │
+│         │ NetworkPolicy: ingress allowed only to 4180 from ingress ns   │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  DASHBOARD POD (namespace: same as OpenShell gateway)                   │
+│  - automountServiceAccountToken: false; no Kubernetes RBAC              │
+│                                                                         │
+│  [oauth2-proxy sidecar]  image oauth2-proxy/oauth2-proxy:v7.15.2        │
+│  - Listens 4180/TCP; OIDC auth code (+ optional PKCE S256)              │
+│  - Optional --allowed-role / --allowed-group sign-in filter             │
+│  - ^/api/ returns 401 instead of redirect                               │
+│         │                    │                                          │
+│         │                    │ Port: 443/TCP  Protocol: HTTPS           │
+│         │                    │ Encryption: TLS (system CA or            │
+│         │                    │   oidc.caConfigMapName)                  │
+│         │                    │ Auth: OAuth2 client secret               │
+│         │                    └──────────► [OIDC issuer] (EXTERNAL)      │
+│         │                                                               │
+│         │ Port: 8080/TCP on 127.0.0.1 (loopback, in-pod)                │
+│         │ Protocol: HTTP / WebSocket                                    │
+│         │ Encryption: None (pod loopback)                               │
+│         │ Auth: x-forwarded-access-token header                         │
+│         ▼                                                               │
+│  [BFF - openshell-dashboard]                                            │
+│  - Image: quay.io/rhoai/odh-openshell-dashboard-rhel9                   │
+│  - Binary /usr/local/bin/openshell-dashboard, UID 65532                 │
+│  - LISTEN_ADDRESS=127.0.0.1 (chart)                                     │
+│  - Token presence check only; NO validation, NO authorization (ADR 0002)│
+│  - Terminal WebSocket: same-origin check; no CORS                       │
+│  - Optional inbound TLS (TLS_CERT_FILE/KEY): TLS 1.3 minimum            │
+│         │                                                               │
+│         │ Port: 8080/TCP (chart default; standalone localhost:50051)    │
+│         │ Protocol: gRPC (HTTP/2), incl. bidi streams                   │
+│         │ Encryption: TLS 1.2+ when grpcs:// or https://                │
+│         │   !! plaintext allowed for grpc:// / http:// (bearer exposed) │
+│         │ Auth: Per-RPC Bearer (user JWT) + optional mTLS client cert   │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  OPENSHELL GATEWAY (Service openshell.<ns>.svc.cluster.local)           │
+│                                                                         │
+│  [OpenShell gateway 0.1.x]                                              │
+│  - Validates JWT against issuer JWKS                                    │
+│  - Enforces platform admin / workspace ADMIN / member roles             │
+│  - Holds all state: workspaces, sandboxes, policies, providers          │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Trust Boundary Note:
+- The network path to BFF port 8080 IS the security boundary. Any request
+  reaching 8080 directly can present any header. Enforced by the chart via
+  loopback bind, Service exposing only 4180, and NetworkPolicy.
+- mTLS-only gateways: all users share the BFF certificate identity; the chart
+  refuses a client cert unless oidc.allowedGroups / oidc.allowedRoles is set.
+- No egress NetworkPolicy.
+
+RBAC Summary:
+- ServiceAccount: chart fullname, automountServiceAccountToken: false
+- ClusterRoles / Roles / Bindings: none (BFF never calls the Kubernetes API)
+- Authorization: performed entirely by the OpenShell gateway on the user JWT
+
+Secrets:
+- console-oidc (Opaque) - oauth2-proxy client-secret, cookie-secret; manual; no rotation
+- openshell-client-tls (Opaque/TLS) - ca.crt for gateway TLS; from gateway install; read at start
+- <gateway.clientCertSecretName> (kubernetes.io/tls, optional) - mTLS client cert; manual
+- <authProxy.tls.secretName> (kubernetes.io/tls, optional) - oauth2-proxy HTTPS for reencrypt; manual/service-ca; restart to rotate
+- keycloak-tls, keycloak-admin (dev only) - throwaway Keycloak; not for production
+
+Crypto / FIPS:
+- Konflux build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, UBI 9 (OpenSSL-backed)
+- Inbound TLS 1.3 min; outbound gateway TLS 1.2 min; Go default ciphers; no InsecureSkipVerify
+- No JWT library in BFF (tokens are not parsed)

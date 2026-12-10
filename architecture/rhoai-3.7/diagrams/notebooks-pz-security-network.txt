@@ -1,0 +1,123 @@
+notebooks-pz (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/notebooks-pz.md
+Scope note: this repo ships container images and ImageStream manifests only.
+Gateway, HTTPRoute, kube-rbac-proxy, Service, NetworkPolicy and ServiceAccount
+are created by the notebook controller (platform), not by this repo.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [User Browser]                                                         │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS 1.2+                                          │
+│         │ Auth: OpenShift OAuth / OIDC session                          │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform - created by notebook controller)                    │
+│                                                                         │
+│  [Platform Gateway + HTTPRoute]                                         │
+│  - TLS termination at Gateway                                           │
+│         │                                                               │
+│         │ Port: 8443/TCP                                                │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS                                               │
+│         │ Auth: Bearer token + SubjectAccessReview                      │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACE (Data Science Project)                                  │
+│  Isolation: NetworkPolicy + per-namespace RBAC (notebook controller)    │
+│                                                                         │
+│  ┌─ Jupyter workbench pod ───────────────────────────────────────────┐  │
+│  │ [kube-rbac-proxy sidecar] 8443/TCP HTTPS (enforcement point)       │  │
+│  │         │ Port: 8888/TCP  Protocol: HTTP                          │  │
+│  │         │ Encryption: None (pod-local)  Auth: None                │  │
+│  │         ▼                                                         │  │
+│  │ [JupyterLab] 8888/TCP, --ServerApp.ip="" (all interfaces)         │  │
+│  │  - token/password blanked via NOTEBOOK_ARGS                       │  │
+│  │  - allow_origin="*"  (relies entirely on proxy)                   │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌─ code-server workbench pod ───────────────────────────────────────┐  │
+│  │ [kube-rbac-proxy sidecar] 8443/TCP HTTPS                           │  │
+│  │         │ 8888/TCP HTTP, no TLS, no auth                          │  │
+│  │         ▼                                                         │  │
+│  │ [nginx] 8888/TCP                                                  │  │
+│  │    ├── ${NB_PREFIX}/ ──► [code-server] 8787/TCP HTTP/WS           │  │
+│  │    │                      --auth none                             │  │
+│  │    │                      codeserver-minimal : 127.0.0.1          │  │
+│  │    │                      codeserver (ds)    : 0.0.0.0 / [::]  !! │  │
+│  │    │                      codeserver-baseline: 0.0.0.0 / [::]  !! │  │
+│  │    └── /api/kernels/ ──► [httpd CGI access.cgi] 8080/TCP HTTP     │  │
+│  │                           (Jupyter-compatible activity for culler)│  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│   !! RISK: on datascience/baseline variants the unauthenticated IDE     │
+│      is reachable at <pod-ip>:8787, bypassing kube-rbac-proxy and       │
+│      nginx. Only the platform NetworkPolicy prevents other pods from    │
+│      reaching it. Recommended: bind 127.0.0.1 like codeserver-minimal.  │
+│                                                                         │
+│  ┌─ che-code workbench pod (no Konflux pipeline / ImageStream) ──────┐  │
+│  │ [nginx] 8888/TCP HTTP (EXPOSE 8888)                               │  │
+│  │    ├──► [che-code] 127.0.0.1:3100 HTTP, --without-connection-token│  │
+│  │    └──► [culler-server.py] 127.0.0.1:8080 HTTP                    │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  [Pipeline runtime pod] odh-pipeline-runtime-* / jupyter-universal      │
+│  - No listener; launched by DSP/Argo with Pod SA                        │
+│  - Runs Elyra bootstrapper.py                                           │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EGRESS                                                                 │
+│                                                                         │
+│  Workbench ──► [Data Science Pipelines API]                             │
+│                Port: 8443/TCP  HTTPS  TLS  Auth: Bearer token           │
+│  Workbench ──► [Kubernetes API]                                         │
+│                Port: 443/TCP   HTTPS  TLS  Auth: Pod SA token           │
+│  Workbench ──► [Git / PyPI / Hugging Face / GitHub Copilot]             │
+│                Port: 443/TCP   HTTPS  TLS (system trust)  Auth: user    │
+│                (Git also SSH 22/TCP)                                    │
+│  Runtime   ──► [S3-compatible object storage]                           │
+│                Port: 443/TCP   HTTPS, or HTTP per endpoint scheme       │
+│                Encryption: TLS only if endpoint is https://             │
+│                Auth: AWS access keys or AWS_ROLE_ARN + web identity     │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Authentication & Authorization Summary:
+- JupyterLab 8888            : none in-container; enforced by kube-rbac-proxy + Gateway
+- code-server via nginx 8888 : --auth none; enforced by platform proxy
+- code-server 8787 (ds/base) : --auth none; NO in-image enforcement; NetworkPolicy only
+- che-code 3100              : --without-connection-token; loopback bind + platform proxy
+
+RBAC Summary:
+- None defined in this repository (no ClusterRoles, Roles or bindings).
+- Workbench pod ServiceAccount and RBAC are created by the notebook controller.
+- Pod SA token is scoped to the user's namespace (Kubernetes RBAC).
+
+Service Mesh Configuration:
+- None defined in this repository. No PeerAuthentication / AuthorizationPolicy.
+
+Services:
+- None shipped. `notebook` ClusterIP 8888/TCP HTTP exists only in test kustomize (CI).
+
+Secrets (consumed at runtime, none shipped):
+- AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (env from data-connection Secret)
+  - S3 access in runtime images; provisioned by DSP / Elyra / user; no auto-rotate
+- AWS_WEB_IDENTITY_TOKEN_FILE (projected SA token)
+  - Web-identity S3 auth; rotated by kubelet
+- rhel-subscription-activation-key-rhoai-devops-for-notebooks-rhel9-6 (Konflux secret)
+  - RHEL entitlement at build time only; no auto-rotate
+
+TLS / Crypto:
+- No TLS on any in-container listener (Jupyter, nginx, httpd, code-server, che-code).
+- RHEL 9.8 system OpenSSL from AIPCC bases; compat-openssl11 for check-payload.
+- DEFAULT:PQ crypto policy set only in Spyre and che-code images.
+- che-code bundles its own libssl/libcrypto via LD_LIBRARY_PATH (may bypass FIPS provider).
+- mongocli built CGO_ENABLED=1 -tags strictfipsruntime.
+- Non-FIPS libs available to user code: pycryptodome, pynacl, paramiko.
+
+Supply Chain:
+- 15 Konflux PR pipelines, hermetic: true; RPM + pip prefetch (Hermeto).
+- Multi-arch: CPU images amd64/arm64/ppc64le/s390x; CUDA amd64/arm64; ROCm amd64.
+- Gap: --no-verify-hashes on all Jupyter/runtime installs except Spyre (--require-hashes).
+- Gap: Spyre base image tag-pinned, not digest-pinned; RELEASE=3.6 on rhoai-3.7 branch.

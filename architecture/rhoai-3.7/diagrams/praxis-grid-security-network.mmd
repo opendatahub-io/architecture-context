@@ -1,0 +1,87 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["Inference client"]
+        AdminUser["Grid admin"]
+        ExtAPI["External inference APIs<br/>OpenAI, Anthropic, ...<br/>443/TCP TLS system CAs"]
+    end
+
+    subgraph PeerSites["PEER SITES (other clusters, Internet / WAN)"]
+        PeerOp["Peer grid-operator<br/>site B"]
+        PeerPGW["Peer provider gateway<br/>8080/TCP mTLS"]
+    end
+
+    subgraph Edge["CLUSTER EDGE - LoadBalancer / passthrough Routes"]
+        LBSignals["grid-operator-signals<br/>LoadBalancer 9091/TCP<br/>Route 443 passthrough<br/>NetworkPolicy: any source"]
+        LBSwim["grid-operator-swim<br/>LoadBalancer 7946/UDP<br/>NetworkPolicy: any source"]
+        RouteEnr["enrollment Route<br/>443 passthrough, edge refused"]
+        RouteGW["gateway Route<br/>443 passthrough"]
+    end
+
+    subgraph Cluster["CLUSTER (site A)"]
+        subgraph NS_Grid["Namespace: grid-system"]
+            Operator["grid-operator - leader only<br/>SA: grid-operator<br/>9090/TCP metrics HTTPS no authz<br/>9091/TCP signals mTLS fail-closed<br/>7946/UDP SWIM AES-256-GCM<br/>non-root, RO rootfs, drop ALL"]
+            MetricsSvc["grid-operator-metrics<br/>ClusterIP 9090/TCP<br/>TLS service-ca"]
+            Enrollment["grid-enrollment<br/>8443/TCP TLS, mTLS optional<br/>admin bearer / site token / site leaf"]
+            DB[("grid-db PostgreSQL 16<br/>5432/TCP TLS verify-full<br/>password auth")]
+        end
+
+        subgraph NS_GW["Namespace: gateway namespace"]
+            Consumer["Consumer gateway<br/>Praxis AI or grid-gateway<br/>8080/TCP TLS<br/>api-key / client cert / none"]
+            OverlaySync["grid-overlay-sync sidecar<br/>9091/TCP HTTP no auth"]
+            ProviderGW["Provider gateway<br/>8080/TCP mTLS grid SVID<br/>9443/TCP metrics TokenReview+SAR<br/>creds /run/secrets/grid-credentials"]
+            Backend["Private inference backend<br/>llm-d / vLLM"]
+        end
+
+        subgraph NS_Mon["Namespace: openshift-monitoring / user-workload-monitoring"]
+            Prom["Prometheus<br/>ServiceMonitor HTTPS"]
+        end
+
+        K8sAPI["Kubernetes API Server<br/>443/TCP HTTPS TLS 1.2+"]
+        VAP["ValidatingAdmissionPolicies<br/>endpointslice-cleanup<br/>protect-config"]
+    end
+
+    %% External ingress
+    Client -->|HTTPS 8080 or Route 443<br/>TLS<br/>API key / client cert| Consumer
+    Client -.->|via Route| RouteGW
+    RouteGW -.-> Consumer
+    AdminUser -->|HTTPS 443 to 8443<br/>TLS<br/>Grid-admin bearer| RouteEnr
+    RouteEnr --> Enrollment
+
+    %% Peer traffic
+    PeerOp -->|SWIM 7946/UDP<br/>AES-256-GCM shared key<br/>ECDSA P-256 signed| LBSwim
+    LBSwim -->|holder EndpointSlice| Operator
+    PeerOp -->|HTTPS 9091 / 443<br/>mTLS TLS 1.2+<br/>pin or SPIFFE| LBSignals
+    LBSignals -->|holder EndpointSlice| Operator
+    Operator -->|SWIM + mTLS signals poll<br/>egress| PeerOp
+
+    %% Data plane
+    Consumer -->|HTTPS 8080<br/>mTLS SNI site.grid.internal<br/>grid SVID| ProviderGW
+    Consumer -->|HTTPS 8080<br/>mTLS grid SVID| PeerPGW
+    ProviderGW -->|HTTP/HTTPS<br/>TLS backend CA<br/>injected bearer| Backend
+    Consumer -->|HTTPS 443<br/>TLS<br/>bearer from Secret| ExtAPI
+    Consumer -->|HTTPS 9091<br/>mTLS local leaf| Operator
+
+    %% Control plane
+    Operator -->|HTTPS 443<br/>SA token| K8sAPI
+    OverlaySync -->|HTTPS 443<br/>SA token<br/>watch one ConfigMap| K8sAPI
+    OverlaySync -->|file routing-overlay.json| Consumer
+    Operator -->|HTTPS 8443<br/>site token / mTLS leaf<br/>pinned CA| Enrollment
+    Enrollment -->|Postgres 5432<br/>TLS verify-full<br/>password| DB
+    Enrollment -->|HTTPS 443<br/>TokenReview + SAR| K8sAPI
+    Prom -->|HTTPS 9090<br/>TLS service-ca<br/>no app authz| MetricsSvc
+    MetricsSvc --> Operator
+    K8sAPI --- VAP
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef peer fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef k8s fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+
+    class Client,AdminUser,ExtAPI external
+    class PeerOp,PeerPGW peer
+    class LBSignals,LBSwim,RouteEnr,RouteGW ingress
+    class Operator,Enrollment,DB,Consumer,ProviderGW,Backend,Prom internal
+    class MetricsSvc,OverlaySync risk
+    class K8sAPI,VAP k8s

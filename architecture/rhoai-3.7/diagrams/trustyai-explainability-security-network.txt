@@ -1,0 +1,154 @@
+TrustyAI Explainability Service (Java) - Security Network Diagram
+Source: architecture/rhoai-3.7/trustyai-explainability.md (commit 48e8bf4, branch rhoai-3.7)
+
+NOTE: In RHOAI 3.7 the operator bundle ships the Python implementation
+(odh-trustyai-service-py-rhel9). This Java service appears legacy/transitional.
+The topology below shows the trustyai-service-operator deployment (3.7 template)
+and, separately, the legacy in-repo kustomize manifests.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User / ODH Dashboard]                                                      │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (OpenShift router)                                 │
+│         │ Auth: Bearer token (OpenShift)                                     │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                  │
+│                                                                              │
+│  [Route <name>] (operator route template)                                    │
+│  - TLS Mode: reencrypt                                                       │
+│  - Backend: Service <name>-tls  443/TCP → 8443                               │
+│         │                                                                    │
+│         │ Port: 8443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: service-CA TLS (reencrypt)                             │
+│         │ Auth: Bearer token                                                 │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: <TrustyAIService namespace>  (per-tenant, single instance)      │
+│  NetworkPolicy: operator-managed (only control on unauthenticated paths)    │
+│                                                                              │
+│  ┌── trustyai-service Pod ─────────────────────────────────────────────┐    │
+│  │                                                                      │    │
+│  │  [kube-rbac-proxy]  8443/TCP HTTPS (cert: <name>-tls, service-CA)   │    │
+│  │  - AuthN: TokenReview (Bearer)                                       │    │
+│  │  - AuthZ: SubjectAccessReview                                        │    │
+│  │         │                                                            │    │
+│  │         │ 127.0.0.1 loopback, HTTP, no encryption, no auth           │    │
+│  │         │ !! Operator 3.7 template targets 8081 (Python app);        │    │
+│  │         │ !! Java app listens on 8080 -> authenticated path broken   │    │
+│  │         ▼                                                            │    │
+│  │  [trustyai-service (Java/Quarkus 3.20)]  8080/TCP HTTP              │    │
+│  │  - No in-app authentication/authorization                            │    │
+│  │  - Declares quarkus.http.ssl-port=4443 (/etc/tls/internal) ->        │    │
+│  │    conflicts with internal-tls-proxy; certs not mounted by 3.7       │    │
+│  │  - RHOAI profile: fairness/drift/identity ON, explainers OFF         │    │
+│  │         ▲                                                            │    │
+│  │         │ 127.0.0.1 → 8080, HTTP                                     │    │
+│  │  [internal-tls-proxy] 4443/TCP HTTPS (cert: <name>-internal)        │    │
+│  │  - --ignore-paths=/,/consumer/kserve/v2,/q/health/*  => NO AUTH      │    │
+│  │         ▲                                                            │    │
+│  └─────────┼────────────────────────────────────────────────────────────┘    │
+│            │                                                                 │
+│  [Service <name>] ClusterIP 80/TCP → 8080 (HTTP), 443/TCP → 4443 (HTTPS)    │
+│            ▲                                                                 │
+│            │ Port: 443/TCP → 4443                                            │
+│            │ Protocol: HTTPS (REST / CloudEvents)                            │
+│            │ Encryption: service-CA TLS                                      │
+│            │ Auth: NONE                                                      │
+│            │                                                                 │
+│  ┌─ In-cluster clients ──────────────────────────────────────────────┐      │
+│  │ [ModelMesh payload processor] POST /consumer/kserve/v2            │      │
+│  │ [KServe InferenceService logger] POST / (CloudEvents, gzip≤100MB) │      │
+│  └───────────────────────────────────────────────────────────────────┘      │
+│                                                                              │
+│  [Prometheus (user-workload monitoring)] ─► GET /q/metrics                  │
+│  - Port: 8080/TCP, Protocol: HTTP, Encryption: None (legacy ServiceMonitor) │
+│  - Auth: bearerTokenFile sent, NOT checked by app; 4s interval              │
+│  - Relabel: keep trustyai_.*                                                 │
+│                                                                              │
+│  [PVC] CSV data (PVC storage mode)                                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EGRESS / BACKING SERVICES                                                   │
+│                                                                              │
+│  [MariaDB / MySQL]          (service.storage-format=DATABASE)               │
+│  - Port: from DB Secret, Protocol: JDBC                                      │
+│  - Encryption: optional TLS (requireSSL=true&sslMode=verify-ca,             │
+│    CA at /etc/tls/db/ca.crt)                                                 │
+│  - Auth: username/password (DB config Secret)                                │
+│                                                                              │
+│  [MinIO / S3-compatible]    (service.storage-format=MINIO)                  │
+│  - Port: from minio.endpoint, Protocol: HTTP(S)                              │
+│  - Encryption: depends on endpoint scheme                                    │
+│  - Auth: access/secret key from plain Quarkus config (no Secret wiring)      │
+│                                                                              │
+│  [Local model server]       (explainers; DISABLED in RHOAI, live in ODH)    │
+│  - Port: model gRPC port, Protocol: gRPC KServe v2 ModelInfer                │
+│  - Encryption: NONE (usePlaintext()), Auth: NONE                             │
+│  - SSRF guard: LocalServiceURLValidator - dot-free local service names only │
+│                                                                              │
+│  [Kubernetes API]           (legacy initContainer only)                     │
+│  - Port: 443/TCP, HTTPS/TLS, Auth: ServiceAccount token                      │
+│  - Action: oc apply model-serving-config ConfigMap                           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+LEGACY IN-REPO MANIFESTS (explainability-service/manifests/, not used by RHOAI)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  [External Client] ─► Route "trustyai"  HTTP, tls: null, NO AUTH            │
+│        ─► Service trustyai-service ClusterIP 80/TCP → 8080 HTTP             │
+│        ─► trustyai-service container (no auth)                               │
+│  initContainer config-map-overrider (ose-cli) writes model-serving-config    │
+│  with http://trustyai-service.<ns>/consumer/kserve/v2 (plain HTTP)           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (legacy manifest):
+- ClusterRole: trustyai-role
+  - API Groups: "" (core)
+  - Resources: configmaps
+  - Verbs: create, delete, get, list, patch, update, watch
+- ClusterRoleBinding: trustyai-clusterrolebinding
+  - Subject: ServiceAccount trustyai-serviceaccount
+  - RISK: cluster-wide ConfigMap CRUD, only one ConfigMap in own namespace needed
+- Operator deployment: RBAC owned by trustyai-service-operator (not in this repo)
+
+Service Mesh Configuration:
+- None. No Istio PeerAuthentication/AuthorizationPolicy. TLS via service-CA
+  certificates on kube-rbac-proxy sidecars.
+
+Authentication & Authorization:
+- In-app: NONE (no Quarkus security extension, no @RolesAllowed)
+- Route → 8443: Bearer token, kube-rbac-proxy TokenReview + SubjectAccessReview
+- 4443 paths /, /consumer/kserve/v2, /q/health/*: intentionally unauthenticated
+- /q/metrics: Prometheus sends bearer token; app does not verify
+
+Secrets:
+- /etc/tls/internal/tls.{crt,key} (kubernetes.io/tls) - Quarkus HTTPS 4443;
+  expected from service-CA, NOT mounted by 3.7 operator template; auto-rotate
+- <name>-internal, <name>-tls (kubernetes.io/tls) - kube-rbac-proxy serving
+  certs, OpenShift service-CA, auto-rotate
+- DB configuration Secret (Opaque) - kind, user, password, service, port, name,
+  generation; user/operator provisioned; no rotation
+- DB CA /etc/tls/db/ca.crt - verify DB server cert; no rotation
+- MinIO credentials - Quarkus config/env (no Secret wiring in repo); no rotation
+- Default DB creds in application.properties: quarkus/quarkus
+
+FIPS / Crypto:
+- JVM bytecode on ubi9/openjdk-17-runtime (digest-pinned); JDK JSSE follows
+  RHEL system FIPS policy; OpenSSL present via UBI9
+- Quarkus/Vert.x default TLS on 4443, no explicit protocol/cipher config
+- No MD5/SHA1/custom Cipher use detected
+- Explainer gRPC egress plaintext
+
+Known Risks:
+1. Unauthenticated ingestion (/consumer/kserve/v2, /) - any pod reaching 4443
+   can inject inference records; NetworkPolicy is sole control.
+2. Port drift: operator 3.7 template (8081, 4443 sidecar) vs Java app (8080,
+   ssl-port 4443) - service would not work behind 3.7 operator as-is.
+3. Legacy manifest: plaintext external Route with no auth; cluster-wide
+   ConfigMap CRUD ClusterRole.
+4. Plaintext gRPC to model servers (ODH builds only).
+5. MinIO credentials in plain config; default DB creds quarkus/quarkus.

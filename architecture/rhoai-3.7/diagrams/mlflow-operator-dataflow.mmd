@@ -1,0 +1,44 @@
+sequenceDiagram
+    participant Client as MLflow client / Dashboard
+    participant Admin as Cluster Admin
+    participant GW as data-science-gateway<br/>443/TCP HTTPS
+    participant MLflow as MLflow server<br/>8443/TCP HTTPS (uvicorn TLS)
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant DB as PostgreSQL / MySQL<br/>5432 / 3306 TCP
+    participant Store as Object storage<br/>443 (9000/8333/8334)
+    participant Op as mlflow-operator<br/>manager
+    participant SCA as OpenShift service-ca
+    participant Prom as Prometheus
+
+    Note over Client,Store: Flow 1 - User/SDK request via platform gateway
+    Client->>GW: HTTPS /mlflow/*<br/>TLS, Bearer token
+    GW->>MLflow: HTTPRoute /mlflow → 8443/TCP<br/>TLS (service-ca cert), token forwarded
+    MLflow->>K8s: SelfSubjectAccessReview<br/>TLS 1.2+, caller bearer token
+    K8s-->>MLflow: allowed / denied
+    MLflow->>DB: SQL query (or SQLite on PVC)<br/>TLS verify-full when CA set, DB creds
+    DB-->>MLflow: Metadata
+    MLflow->>Store: Artifact read/write<br/>HTTPS, cloud creds / mlflow-artifact-connection
+    Store-->>MLflow: Artifacts
+    MLflow-->>GW: Response
+    GW-->>Client: Response
+
+    Note over Admin,SCA: Flow 2 - MLflow CR reconciliation
+    Admin->>K8s: create/update MLflow CR<br/>CEL + VAP (warn) admission, user token
+    K8s-->>Op: Watch event<br/>SA token
+    Op->>Op: Render charts/mlflow in-process
+    Op->>K8s: Scale Deployments to 0, wait for zero replicas
+    Op->>K8s: Run migration Job
+    Op->>K8s: Apply Deployment/Service/SA/RBAC/PVC/<br/>NetworkPolicy/ServiceMonitor/CronJobs
+    Op->>K8s: Apply HTTPRoute, ConsoleLink, update status URLs
+    SCA->>K8s: Issue mlflow-tls / mlflow-artifacts-tls Secrets
+
+    Note over Op,K8s: Flow 3 - Workspace RBAC provisioning
+    K8s-->>Op: Namespace labelled<br/>opendatahub.io/global-mlflow-workspace
+    Op->>K8s: Read Auth CR auth<br/>allowedGroups, adminGroups
+    Op->>K8s: Create/patch RoleBindings<br/>odh-group-mlflow-view / -edit
+
+    Note over Prom,Op: Flow 4 - Metrics scraping
+    Prom->>Op: GET /metrics 8443/TCP HTTPS<br/>Bearer → TokenReview + SAR
+    Op-->>Prom: Operator metrics
+    Prom->>MLflow: GET /metrics 8443/TCP HTTPS<br/>service-ca CA + serverName
+    MLflow-->>Prom: MLflow metrics

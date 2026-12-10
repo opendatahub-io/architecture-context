@@ -1,0 +1,113 @@
+ML Metadata (odh-mlmd-grpc-server) - Security Network Diagram
+Source: architecture/rhoai-3.7/ml-metadata.md
+Note: The repository has no Kubernetes manifests. Service, Envoy and DB
+deployment details come from DSPO (data-science-pipelines architecture doc).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [Browser / Dashboard user]                                             │
+│         │                                                               │
+│         │ Port: DSPO-defined                                            │
+│         │ Protocol: gRPC-Web over HTTPS                                 │
+│         │ Encryption: TLS                                               │
+│         │ Auth: Platform auth proxy                                     │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (DSPO-managed, not in this repo)                               │
+│                                                                         │
+│  [MLMD Envoy proxy]                                                     │
+│  - Translates gRPC-Web → gRPC                                           │
+│         │                                                               │
+│         │ Port: 8080/TCP                                                │
+│         │ Protocol: gRPC (HTTP/2)                                       │
+│         │ Encryption: NONE by default; TLS/mTLS only if ssl_config set  │
+│         │ Auth: NONE                                                    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (DSPA namespace)                                      │
+│                                                                         │
+│  [KFP v2 driver / launcher / API server] ──────┐                        │
+│     Port: 8080/TCP, gRPC, plaintext default    │                        │
+│     (optional TLS: METADATA_TLS_ENABLED)       │                        │
+│     Auth: NONE                                 ▼                        │
+│                                                                         │
+│  [metadata_store_server]  (ds-pipeline-metadata-grpc-<dspa>)            │
+│  - Image: quay.io/rhoai/odh-mlmd-grpc-server-rhel9                      │
+│  - Base: ubi9/ubi-minimal-pqc, runs as UID 65534                        │
+│  - Service: ClusterIP 8080/TCP → 8080 (gRPC), exposure Internal         │
+│  - Bind: 0.0.0.0:8080, InsecureServerCredentials unless ssl_config      │
+│  - TLS lib: statically linked BoringSSL (NOT FIPS-validated,            │
+│    bypasses RHEL OpenSSL)                                               │
+│  - AuthN/AuthZ: none; any reachable client has full read/write          │
+│  - Kubernetes API: not used                                             │
+│         │                                                               │
+│         │ Port: 3306/TCP (configurable)                                 │
+│         │ Protocol: MySQL wire protocol                                 │
+│         │ Encryption: Optional TLS (BoringSSL);                         │
+│         │   server cert NOT verified by default                         │
+│         │   (--mysql_config_verify_server_cert=false)                   │
+│         │ Auth: username/password, optional client cert                 │
+│         ▼                                                               │
+│  [MariaDB per DSPA (DSPO-managed) or external MySQL]                    │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  OPTIONAL / ALTERNATE BACKENDS                                          │
+│                                                                         │
+│  [PostgreSQL]                                                           │
+│  - Port: 5432/TCP (configurable)                                        │
+│  - Encryption: NONE possible (libpq 12.17 built without USE_OPENSSL;    │
+│    sslmode=require fails at connect)                                    │
+│  - Auth: password / passfile                                            │
+│                                                                         │
+│  [SQLite in-memory fake DB]                                             │
+│  - In-process; used silently when no DB config is supplied              │
+│  - Data lost on restart                                                 │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Ingress:
+- None defined in this repository.
+
+Egress:
+- MySQL/MariaDB   3306/TCP  MySQL       Optional TLS (no server cert verify by default)  user/password, opt. client cert
+- PostgreSQL      5432/TCP  PostgreSQL  None (libpq without SSL)                         password / passfile
+
+RBAC Summary:
+- ClusterRoles: none
+- RoleBindings: none
+- The server does not call the Kubernetes API.
+
+Service Mesh Configuration:
+- None in this repository. Network isolation relies on DSPO NetworkPolicy
+  and the DSPO-managed Envoy/auth proxy.
+
+Authentication & Authorization:
+- ml_metadata.MetadataStoreService/* (8080), all RPCs
+  - Mechanism: none; optional mTLS via ssl_config.client_verify
+  - Enforcement: gRPC server transport only
+  - Policy: any reachable client has full read/write
+
+Secrets:
+- DB credentials (DSPO: ds-pipeline-db-<dspa>) (Opaque) - MySQL user/password,
+  passed as flags (visible in process args) or config file; provisioned by
+  DSPO/user; no auto-rotation
+- gRPC TLS key/cert (optional) - inline PEM in MetadataStoreServerConfig
+  text proto (server_key, server_cert, custom_ca); provisioned by deployer;
+  read once at startup, no rotation
+
+Crypto / FIPS:
+- TLS library: BoringSSL commit 648cbaf0, statically linked via gRPC 1.58.3
+  and MariaDB Connector/C
+- Min/Max TLS version: not set (library defaults)
+- Cipher suites: gRPC defaults; MySQL client cipher via --mysql_config_sslcipher
+- OpenSSL present in base image but not used by the binary
+- Not FIPS-compliant crypto path
+
+Build / Supply Chain:
+- Konflux hermetic: "false"; Bazel 6.3.2 curl-downloaded; Fedora COPR enabled
+- Statically vendored: PostgreSQL 12.17 (EOL), gRPC 1.58.3, ZetaSQL 2023,
+  SQLite 3.47.2, Abseil 20230802, BoringSSL pinned - RPM scanners may miss CVEs
+
+Multi-Tenancy:
+- One MLMD instance per DSPA (per namespace), enforced by DSPO
+- No tenant fields in the data model; sharing one DB across DSPAs shares all lineage

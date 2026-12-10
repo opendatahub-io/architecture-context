@@ -1,0 +1,130 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Browser["Browsers / API clients"]
+        MaaSClient["MaaS API consumers<br/>sk-oai-* keys"]
+        InfClient["Inference / batch clients<br/>K8s bearer token"]
+    end
+
+    subgraph Ingress["INGRESS (DMZ) - openshift-ingress, OSSM Envoy"]
+        DSG["data-science-gateway<br/>rh-ai.DOMAIN 443/TCP HTTPS<br/>ext_authz, fail-closed<br/>XKS: rh-ai-gateway"]
+        AddGW["additionalIngresses gateways<br/>new in 3.7<br/>per-gateway kube-auth-proxy"]
+        MaaSGW["maas-default-gateway<br/>maas.DOMAIN 443/TCP HTTPS<br/>Kuadrant AuthPolicy + TRLP<br/>Praxis ext_proc, fail-closed"]
+        InfGW["openshift-ai-inference<br/>443/TCP HTTPS<br/>AuthPolicy TokenReview + SAR<br/>EPP ext_proc 9002"]
+        KAP["kube-auth-proxy<br/>8443/TCP /oauth2/auth<br/>2 replicas + HPA"]
+        Redirect["dashboard-redirect nginx<br/>301 legacy hosts"]
+    end
+
+    subgraph Legacy["LEGACY INGRESS - OpenShift router"]
+        Routes["OpenShift Routes<br/>DSP, TrustyAI, NeMo, Feast,<br/>observability x5, rhoai-mcp,<br/>praxis-grid, openshell"]
+        Planner["llm-d-planner Route<br/>NO AUTH"]
+        PlainIng["Plain Ingress<br/>ogx, kserve raw<br/>no auth at ingress"]
+    end
+
+    subgraph Internal["INTERNAL - gateway-only mesh, no platform mTLS"]
+        direction TB
+
+        subgraph NS_Op["redhat-ods-operator"]
+            RHODS["rhods-operator<br/>3 replicas, leader election<br/>9443 webhook, 8443 metrics"]
+        end
+
+        subgraph NS_Apps["redhat-ods-applications"]
+            Dashboard["odh-dashboard + BFFs<br/>kube-rbac-proxy SAR"]
+            UIBackends["Notebooks, Ray dashboards,<br/>model registry, MLflow,<br/>openshell-dashboard"]
+            DCH["data-connect-hub<br/>REST + Flight gRPC"]
+            MaaSAPI["maas-api<br/>8443/TCP<br/>trusts X-MaaS-*"]
+            Praxis["Praxis ext_proc<br/>ai-gateway-controller"]
+            IPP["legacy IPP ext_proc<br/>9004/TCP, no app auth"]
+            NeMo["NeMo guardrails<br/>/v1/checks via kube-rbac-proxy"]
+            Modules["Module operators<br/>kserve, omc, workbenches,<br/>trainer, trustyai, ..."]
+        end
+
+        subgraph NS_AIGW["redhat-ai-gateway-infra / redhat-ai-grid"]
+            AGOp["ai-gateway-operator"]
+            Grid["praxis-ai-grid-operator<br/>SWIM 7946/UDP, signals 9091"]
+        end
+
+        subgraph NS_Mon["redhat-ods-monitoring"]
+            OTel["OTel collector<br/>OTLP 4317/4318 service-CA TLS"]
+        end
+
+        subgraph NS_User["User namespaces"]
+            EPP["llm-d-router EPP<br/>9002/TCP gRPC"]
+            VLLM["vLLM model servers<br/>8000/TCP, no app auth"]
+            BatchAPI["batch-gateway API<br/>/v1/batches, /v1/files"]
+            BatchProc["batch processor<br/>StatefulSet"]
+            BatchGW["batch-internal-gateway<br/>ClusterIP, X-Gateway-Token"]
+        end
+    end
+
+    subgraph Egress["EGRESS / EXTERNAL DEPENDENCIES"]
+        K8sAPI["Kubernetes API<br/>443/TCP HTTPS<br/>TokenReview / SAR"]
+        OAuth["OpenShift OAuth / OIDC<br/>443/TCP HTTPS"]
+        Authorino["Authorino / Limitador<br/>gRPC 50051/TCP TLS"]
+        ExtLLM["External LLM providers<br/>HTTPS 443/TCP<br/>injected API keys"]
+        DB["rhai-db PostgreSQL<br/>sslmode not enforced"]
+        Registry["Container registries<br/>RELATED_IMAGE digests"]
+    end
+
+    %% External to ingress
+    Browser -->|HTTPS/443| DSG
+    Browser -->|HTTPS/443 alt host| AddGW
+    Browser -->|legacy host| Redirect
+    Browser -->|HTTPS/443| Routes
+    Browser -->|HTTPS/443| Planner
+    Browser -->|HTTP/HTTPS| PlainIng
+    MaaSClient -->|HTTPS/443 API key| MaaSGW
+    InfClient -->|HTTPS/443 bearer| InfGW
+
+    %% Gateway auth
+    DSG -->|ext_authz HTTPS/8443| KAP
+    AddGW -->|ext_authz HTTPS/8443| KAP
+    KAP -->|login redirect| OAuth
+    KAP -->|TokenReview HTTPS/443| K8sAPI
+    MaaSGW -->|wasm AuthPolicy| Authorino
+    InfGW -->|TLS gRPC/50051| Authorino
+
+    %% Central gateway backends
+    DSG -->|HTTPS, Bearer user token<br/>DR insecureSkipVerify| Dashboard
+    DSG -->|HTTPS, Bearer user token| UIBackends
+    DSG -->|HTTPS REST / HTTP2 gRPC| DCH
+    Dashboard -->|HTTPS/443 user token| K8sAPI
+
+    %% MaaS path
+    MaaSGW -->|HTTPS/8443 X-MaaS-*| MaaSAPI
+    MaaSGW -->|ext_proc gRPC| Praxis
+    MaaSGW -.->|legacy pre-stage fail-open| IPP
+    Praxis -->|HTTPS guardrails| NeMo
+    Praxis -->|HTTPS provider key| ExtLLM
+    MaaSGW -->|HTTPS x-maas-* headers| InfGW
+    MaaSAPI -->|PostgreSQL| DB
+    MaaSAPI -->|OTLP gRPC/4317 plaintext| OTel
+
+    %% Inference path
+    InfGW -->|ext_proc gRPC/9002<br/>DR insecureSkipVerify| EPP
+    EPP -->|HTTP/8000| VLLM
+    InfGW -->|HTTPS| BatchAPI
+    BatchAPI --> BatchProc
+    BatchProc -->|X-Gateway-Token<br/>deferred SAR| BatchGW
+    BatchGW -->|HTTP| EPP
+    Grid -->|SA token HTTPS/443| InfGW
+
+    %% Control plane
+    RHODS -->|HTTPS/443 SA token| K8sAPI
+    Modules -->|HTTPS/443 SA token| K8sAPI
+    AGOp -->|HTTPS/443 SA token| K8sAPI
+    RHODS -.->|pull images| Registry
+
+    %% Styling
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef legacy fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef egress fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef risk fill:#ff6b6b,stroke:#333,stroke-width:2px
+
+    class Browser,MaaSClient,InfClient external
+    class DSG,AddGW,MaaSGW,InfGW,KAP,Redirect ingress
+    class Routes,PlainIng legacy
+    class Planner,IPP risk
+    class RHODS,Dashboard,UIBackends,DCH,MaaSAPI,Praxis,NeMo,Modules,AGOp,Grid,OTel,EPP,VLLM,BatchAPI,BatchProc,BatchGW internal
+    class K8sAPI,OAuth,Authorino,ExtLLM,DB,Registry egress

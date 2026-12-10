@@ -1,0 +1,40 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant GW as Gateway proxy<br/>llm-d-inference-gateway<br/>80/TCP HTTP (no TLS, no auth)
+    participant EPP as llm-d-router EPP<br/>9002/TCP gRPC ext-proc<br/>TLS optional
+    participant Sidecar as Decode routing sidecar<br/>8000/TCP HTTP<br/>secure-serving=false
+    participant Prefill as Prefill vLLM<br/>8000/TCP HTTP
+    participant Decode as vLLM pod / local decode vLLM<br/>8000/TCP (8200/TCP in P/D)
+    participant Prom as Prometheus<br/>user-workload monitoring
+    participant KEDA as KEDA operator
+    participant Thanos as Thanos Querier<br/>9091/TCP HTTPS
+    participant KAPI as Kubernetes API<br/>6443/TCP HTTPS
+
+    Note over Client,Decode: Flow 1: Optimized baseline inference (gateway mode)
+    Client->>GW: POST /v1/chat/completions<br/>80/TCP HTTP, no auth (guide default)
+    GW->>EPP: ext-proc request headers/body<br/>9002/TCP gRPC, TLS optional
+    EPP-->>GW: Selected endpoint (prefix-cache / load aware)
+    GW->>Decode: Forward to InferencePool pod IP<br/>8000/TCP HTTP, plaintext
+    Decode-->>GW: Completion (streamed)
+    GW-->>Client: Response
+
+    Note over Client,Decode: Flow 2: Prefill/decode disaggregation
+    Client->>GW: POST /v1/completions<br/>80/TCP HTTP, no auth
+    GW->>EPP: ext-proc<br/>9002/TCP gRPC, TLS optional
+    EPP-->>GW: Decode endpoint + prefill endpoint header
+    GW->>Sidecar: Forward to decode pod<br/>8000/TCP HTTP, plaintext
+    Sidecar->>Prefill: Remote prefill request<br/>8000/TCP HTTP, plaintext
+    Prefill->>Decode: KV-cache blocks via NIXL/UCX<br/>5600/TCP side channel + RDMA, unencrypted
+    Prefill-->>Sidecar: Prefill complete
+    Sidecar->>Decode: Decode request<br/>8200/TCP HTTP (localhost)
+    Decode-->>Sidecar: Generated tokens
+    Sidecar-->>GW: Response
+    GW-->>Client: Response
+
+    Note over Prom,KAPI: Flow 3: KEDA autoscaling on OpenShift
+    Prom->>EPP: Scrape /metrics<br/>9090/TCP HTTP, no auth
+    Prom->>Decode: Scrape /metrics<br/>8000/TCP HTTP, no auth
+    KEDA->>Thanos: PromQL query<br/>9091/TCP HTTPS, TLS (service-ca)<br/>Bearer SA token (cluster-monitoring-view)
+    Thanos-->>KEDA: Metric values
+    KEDA->>KAPI: Scale Deployment / DisaggregatedSet<br/>6443/TCP HTTPS, KEDA SA

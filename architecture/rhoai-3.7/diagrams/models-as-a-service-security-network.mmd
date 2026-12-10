@@ -1,0 +1,81 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["Client<br/>API key sk-oai-* / OpenShift token / OIDC JWT"]
+        Admin["Admin (kubectl / oc)"]
+    end
+
+    subgraph Ingress["INGRESS - openshift-ingress (Gateway API, Istio-based)"]
+        Gateway["maas-default-gateway<br/>maas.CLUSTER_DOMAIN<br/>443/TCP HTTPS, TLS terminate<br/>GatewayClass openshift-default<br/>default-deny TRLP for non-MaaS paths"]
+        IPP["payload-processing (IPP)<br/>9004/TCP gRPC ext_proc<br/>fail-open, 300s timeout<br/>SA payload-processing"]
+        TenantGW["Per-tenant Gateways<br/>443/TCP HTTPS (Tech Preview)"]
+    end
+
+    subgraph Kuadrant["KUADRANT (kuadrant-system / rh-connectivity-link)"]
+        Authorino["Authorino<br/>AuthPolicy enforcement<br/>injects X-MaaS-* headers"]
+        Limitador["Limitador<br/>TokenRateLimitPolicy"]
+    end
+
+    subgraph Tenant["TENANT NAMESPACE (opendatahub / ai-tenant-NAME)"]
+        MaaSAPI["maas-api<br/>8443/TCP HTTPS (service-ca)<br/>9090/TCP metrics HTTPS<br/>SA maas-api"]
+        Cleanup["maas-api-key-cleanup CronJob<br/>SA maas-api-cleanup"]
+    end
+
+    subgraph Control["CONTROL PLANE (opendatahub / redhat-ods-applications)"]
+        Controller["maas-controller<br/>8443/TCP metrics (TokenReview+SAR)<br/>9443/TCP webhooks<br/>8081/TCP probes (no auth)<br/>SA maas-controller (HIGH TRUST)"]
+        Discovery["maas-discovery (optional)<br/>8443/TCP HTTPS<br/>TokenReview + SAR"]
+    end
+
+    subgraph K8s["KUBERNETES CONTROL PLANE"]
+        KAPI["kube-apiserver<br/>6443/TCP HTTPS TLS 1.2+"]
+    end
+
+    subgraph Backends["MODEL BACKENDS"]
+        LLMISvc["KServe LLMInferenceService<br/>8000/TCP"]
+    end
+
+    subgraph ExternalServices["EXTERNAL SERVICES"]
+        Postgres[("PostgreSQL<br/>5432/TCP<br/>TLS per sslmode (not enforced)<br/>creds: maas-db-config")]
+        LLMProv["External LLM providers<br/>443/TCP HTTPS via ServiceEntry<br/>provider creds from credentialRef"]
+        OIDC["OIDC issuers<br/>443/TCP HTTPS"]
+        Loki["LokiStack gateway<br/>8080/TCP HTTPS custom CA"]
+        OTel["OTel collector<br/>4317/TCP OTLP/gRPC PLAINTEXT"]
+    end
+
+    Client -->|"HTTPS/443<br/>TLS (cluster profile)<br/>Bearer token / API key"| Gateway
+    Client -->|HTTPS/443 TLS| TenantGW
+    Admin -->|"HTTPS/6443 TLS<br/>User RBAC"| KAPI
+
+    Gateway -->|"gRPC/9004<br/>TLS SIMPLE insecureSkipVerify<br/>no auth, fail-open"| IPP
+    Gateway -->|gRPC ext_authz in-mesh| Authorino
+    Gateway -->|gRPC in-mesh| Limitador
+    Authorino -->|"HTTPS/6443<br/>TokenReview"| KAPI
+    Authorino -->|"HTTPS/8443<br/>/internal/v1/api-keys/validate<br/>no app auth, NetworkPolicy maas-authorino-allow"| MaaSAPI
+    Gateway -->|"HTTPS/8443<br/>TLS SIMPLE insecureSkipVerify<br/>trusted X-MaaS-* headers"| MaaSAPI
+    Gateway -->|HTTP/8000 in-mesh| LLMISvc
+    Gateway -->|"HTTPS/443 TLS<br/>provider credential injected"| LLMProv
+
+    MaaSAPI -->|"PostgreSQL/5432<br/>DB credentials"| Postgres
+    MaaSAPI -->|"HTTPS/443<br/>access probes, caller creds"| Gateway
+    MaaSAPI -->|"HTTPS/6443<br/>SA token: informers, TokenReview, SAR"| KAPI
+    MaaSAPI -->|"HTTPS/8080<br/>Bearer LOKI_READ_TOKEN"| Loki
+    Cleanup -->|"HTTPS/8443<br/>Bearer SA token (TokenReview)"| MaaSAPI
+
+    KAPI -->|"HTTPS 443→9443<br/>TLS service-ca webhook cert"| Controller
+    Controller -->|"HTTPS/6443<br/>SA maas-controller<br/>creates RBAC, Deployments, policies"| KAPI
+    Controller -->|"HTTPS/443<br/>OIDC discovery probe"| OIDC
+    Discovery -->|"HTTPS/6443<br/>SA maas-discovery"| KAPI
+    IPP -->|"OTLP/gRPC 4317<br/>plaintext"| OTel
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef kuadrant fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef control fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class Client,Admin external
+    class Gateway,IPP,TenantGW ingress
+    class Authorino,Limitador kuadrant
+    class MaaSAPI,Cleanup,LLMISvc internal
+    class Controller,Discovery,KAPI control
+    class Postgres,LLMProv,OIDC,Loki,OTel externalservice

@@ -1,0 +1,84 @@
+graph TB
+    %% llm-d-deployer: deprecated monolithic Helm chart (llm-d v1.0.23)
+    %% The repo builds no images, and every workload uses an external image.
+
+    User["User / Helm<br/>(helm install llm-d)"]
+    Installer["Quickstart installer<br/>(llmd-installer.sh)"]
+
+    subgraph Chart["llm-d Helm chart v1.0.23 (release namespace)"]
+        direction TB
+        CRD["ModelService CRD<br/>modelservices.llm-d.ai v1alpha1<br/>(vendored, crds/)"]
+        Controller["ModelService controller<br/>ghcr.io/llm-d/llm-d-model-service:v0.0.15<br/>probes :8081, Service :8443<br/>leader-elect=false"]
+        Presets["Preset ConfigMaps (4)<br/>basic-gpu / gpu-with-nixl /<br/>gpu-with-nixl-and-redis-lookup (default) /<br/>basic-sim"]
+        Gateway["Inference Gateway<br/>Gateway API Gateway :80 HTTP<br/>Istio (default) / kgateway / GKE L7"]
+        Ingress["Fallback Ingress<br/>(only when gateway.serviceType=NodePort)"]
+        Redis["Redis (Bitnami subchart 20.13.4)<br/>quay.io/sclorg/redis-7-c9s<br/>:8100 → 6379, auth off"]
+        SMs["ServiceMonitors<br/>vLLM (15s) / EPP (10s, bearer)"]
+        SampleMS["Sample ModelService<br/>meta-llama/Llama-3.2-3B-Instruct<br/>+ HTTPRoute"]
+    end
+
+    subgraph Generated["Controller-generated per ModelService (ModelService namespace)"]
+        direction TB
+        EPP["Endpoint Picker (EPP)<br/>llm-d-inference-scheduler:v0.1.0<br/>gRPC :9002 ext-proc, :9003 health, :9090 metrics<br/>NodePort Service"]
+        Pool["InferencePool :8000<br/>+ InferenceModel<br/>(GIE v1alpha2)"]
+        Decode["Decode pods<br/>routing-proxy :8000 (llm-d-routing-sidecar:0.0.7)<br/>→ vLLM :8001 (llm-d:0.0.8)<br/>NIXL :5557"]
+        Prefill["Prefill pods<br/>vLLM :8000 (llm-d:0.0.8)<br/>NIXL :5557"]
+        Route["HTTPRoute<br/>/ → InferencePool"]
+        EPPSA["EPP ServiceAccount<br/>+ RoleBinding"]
+    end
+
+    User -->|installs| Chart
+    Installer -->|installs CRDs, gateway provider,<br/>HF secret, then helm install| Chart
+    SampleMS -->|instance of| CRD
+    CRD -->|watched by| Controller
+    Controller -->|reads baseConfigMapRef| Presets
+    Controller -->|creates| EPP
+    Controller -->|creates| Pool
+    Controller -->|creates| Decode
+    Controller -->|creates| Prefill
+    Controller -->|creates| Route
+    Controller -->|creates| EPPSA
+
+    Ingress -->|HTTP :80| Gateway
+    Gateway -->|matches| Route
+    Route -->|backendRef| Pool
+    Gateway -->|ext-proc gRPC :9002| EPP
+    EPP -->|KV-cache lookup :8100| Redis
+    Pool -->|selects| Decode
+    Decode -->|P/D prefill hop :8000| Prefill
+    Prefill <-->|KV transfer NIXL/UCX :5557| Decode
+    Decode -->|LMCache lookup :8100| Redis
+    SMs -.->|scrape| Decode
+    SMs -.->|scrape| EPP
+
+    %% External dependencies
+    K8sAPI["Kubernetes API<br/>443/TCP"]
+    HF["Hugging Face Hub<br/>huggingface.co:443"]
+    GIE["Gateway API + GIE CRDs"]
+    Istio["Istio 1.27-alpha<br/>(gcr.io/istio-testing)"]
+    Prom["Prometheus Operator"]
+
+    Controller -->|watch / CRUD| K8sAPI
+    Decode -->|model download HF_TOKEN| HF
+    Prefill -->|model download HF_TOKEN| HF
+    EPP -->|tokenizer download| HF
+    Gateway -.->|depends on| GIE
+    Gateway -.->|implemented by| Istio
+    SMs -.->|consumed by| Prom
+
+    style Controller fill:#4a90e2,color:#fff
+    style EPP fill:#4a90e2,color:#fff
+    style Decode fill:#4a90e2,color:#fff
+    style Prefill fill:#4a90e2,color:#fff
+    style Gateway fill:#4a90e2,color:#fff
+    style CRD fill:#f5a623
+    style SampleMS fill:#f5a623
+    style Pool fill:#f5a623
+    style Route fill:#f5a623
+    style Presets fill:#f5a623
+    style Redis fill:#7ed321
+    style K8sAPI fill:#e8e8e8
+    style HF fill:#e8e8e8
+    style GIE fill:#e8e8e8
+    style Istio fill:#e8e8e8
+    style Prom fill:#e8e8e8

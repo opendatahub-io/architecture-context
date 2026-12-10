@@ -1,0 +1,129 @@
+vllm-gaudi (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/vllm-gaudi.md
+Image: odh-vllm-gaudi-rhel9 (Dockerfile.konflux.gaudi), vLLM v0.16.0 + vllm-gaudi v0.16.0
+
+NOTE: This repository ships no Kubernetes Services, Routes, Ingress, RBAC,
+Secrets or NetworkPolicies. Network exposure, TLS and authentication come from
+the consuming KServe runtime (csr-kserve-vllm-gaudi ClusterServingRuntime /
+kserve-config-llm-template-intel-gaudi LLMInferenceServiceConfig) and the
+platform gateway. Values marked "platform-defined" are NOT set by this repo.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [Client]                                                               │
+│         │                                                               │
+│         │ Port: 443/TCP (platform-defined)                              │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: platform-defined                                  │
+│         │ Auth: platform-defined                                        │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform layer - outside this repo)                           │
+│                                                                         │
+│  [Platform gateway / auth proxy]                                        │
+│  - Defined by KServe InferenceService / LLMInferenceService             │
+│         │                                                               │
+│         │ Port: runtime-defined (vLLM default 8000/TCP)                 │
+│         │ Protocol: HTTP (OpenAI API)                                   │
+│         │ Encryption: platform-defined (vLLM default: none)             │
+│         │ Auth: platform-defined (vLLM default: none; optional          │
+│         │       --api-key)                                              │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER - user namespace (KServe predictor pod)                        │
+│                                                                         │
+│  [vllm-gaudi container: vLLM OpenAI API server]                         │
+│  - Entrypoint: python3 -m vllm.entrypoints.openai.api_server            │
+│  - User: UID 2000 / GID 0 (OpenShift arbitrary UID)                     │
+│  - Endpoints (upstream vLLM): /v1/completions, /v1/chat/completions,    │
+│    /v1/models, /health, /metrics                                        │
+│  - logprobs / prompt_logprobs requests rejected (platform.py:77-79)     │
+│  - No Kubernetes API access                                             │
+│         │                                                               │
+│         │ IPC (in-pod, N/A port)                                        │
+│         ▼                                                               │
+│  [HPUWorker + vllm_gaudi plugin]                                        │
+│         │                                                               │
+│         │ Habana driver / SynapseAI 1.23.0-695                          │
+│         ▼                                                               │
+│  [Gaudi HPU device]  resource: habana.ai/gaudi,                         │
+│                      HABANA_VISIBLE_MODULES                             │
+│                                                                         │
+│  [HPUWorker rank N] ◄──────────────► [HPUWorker rank M]                 │
+│         Port: dynamic                                                   │
+│         Protocol: HCCL over RoCE/TCP                                    │
+│         Encryption: NONE at application layer                           │
+│         Auth: NONE                                                      │
+│                                                                         │
+│  [Prefill instance (HPU NIXL connector)] ──► [Decode instance]          │
+│         Port: upstream vLLM NIXL side channel                           │
+│         Protocol: NIXL / ZMQ (upstream vLLM)                            │
+│         Encryption: NONE at application layer                           │
+│         Auth: NONE                                                      │
+│         (optional; NIXL not installed by Konflux Dockerfile)            │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (upstream library defaults)                   │
+│         │ Auth: Token / IAM (platform-provided)                         │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (runtime egress)                                     │
+│                                                                         │
+│  [Model storage - HF Hub / S3 / PVC via KServe storage initializer]     │
+│  - Purpose: model weight loading                                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│  BUILD TIME (Konflux, hermetic: false)                                  │
+│                                                                         │
+│  [Konflux build: Dockerfile.konflux.gaudi]                              │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS               │
+│         │ Auth: none (GPG check for RPM repos only)                     │
+│         ▼                                                               │
+│  vault.habana.ai (Habana RPMs, PyTorch tarball)                         │
+│  mirror.stream.centos.org (CentOS Stream 9 AppStream/CRB/BaseOS)        │
+│  dl.fedoraproject.org (EPEL release RPM)                                │
+│  pypi.org (unpinned Python packages)                                    │
+│  github.com (git clone vllm + vllm-gaudi at v0.16.0)                    │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. No ClusterRoles, Roles, RoleBindings or ServiceAccounts defined in
+  this repository. The container does not call the Kubernetes API.
+  ServiceAccount is assigned by the consuming KServe runtime.
+
+Service Mesh Configuration:
+- None in this repository. Any PeerAuthentication / AuthorizationPolicy /
+  NetworkPolicy comes from kserve-module and the platform gateway.
+
+Secrets:
+- None defined in this repository. Model storage credentials, if any, are
+  provided by the KServe runtime / storage initializer.
+
+Authentication & Authorization:
+- vLLM OpenAI API (GET, POST): no auth in image by default (optional vLLM
+  --api-key). Enforcement delegated to platform (KServe / gateway / auth
+  proxy). Unauthenticated if exposed without the platform auth layer.
+
+FIPS / Crypto:
+- OpenSSL FIPS provider REMOVED (rpm -e --nodeps openssl-fips-provider-so,
+  Dockerfile.konflux.gaudi:59-64) -> FIPS-mode operation impossible.
+- CentOS Stream 9 and EPEL RPMs mixed into UBI 9.6 base
+  (Dockerfile.konflux.gaudi:79-81, 102-104).
+- vllm_gaudi imports no crypto libraries and contains no TLS code.
+- Base image is registry.access.redhat.com/ubi9/ubi:9.6, not the AIPCC
+  Gaudi base image.
+
+Build Hermeticity:
+- RPM lock file: none   - Python lock file: none (lower bounds only)
+- Artifact lock: none   - Hermeto prefetch: none (hermetic: false)
+- Konflux build clones upstream GitHub tags; checked-out repo source is not
+  used in the image.
+
+Key Risks:
+1. API server is unauthenticated, plain HTTP by default; relies entirely on
+   platform layer.
+2. HCCL and NIXL peer traffic is unencrypted and unauthenticated at the
+   application layer.
+3. FIPS provider removed; non-hermetic, non-AIPCC build with mixed
+   CentOS Stream / EPEL content.

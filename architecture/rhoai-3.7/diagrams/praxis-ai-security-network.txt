@@ -1,0 +1,144 @@
+PRAXIS-AI SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/praxis-ai.md (praxis-proxy/ai @ 53e0079b, v0.14.0)
+Note: The repository ships NO Kubernetes manifests (no Service, Route, NetworkPolicy,
+RBAC, or Secret). Ports come from Containerfile EXPOSE and server/src/default.yaml.
+Authentication and external TLS exposure are deployment-owned.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                       │
+│                                                                             │
+│  [Clients: SDKs, Codex, Claude Code, apps]                                  │
+│         │                                                                   │
+│         │ Protocol: HTTPS (to platform boundary)                            │
+│         ▼                                                                   │
+│  [Platform auth + TLS boundary] -- deployment-owned, NOT in repo            │
+│  "Put public listeners behind your authentication and TLS boundary"         │
+│         │                                                                   │
+│         │ Port: 8080/TCP (configurable)                                     │
+│         │ Protocol: HTTP/1.1, HTTP/2                                        │
+│         │ Encryption: Optional TLS 1.2/1.3 (rustls + OpenSSL provider;      │
+│         │             Extended Master Secret required on TLS 1.2)           │
+│         │ Auth: optional mTLS client certs (WebPKI + CRL),                  │
+│         │       SPIFFE peer_identity_trust, JWT (full profile only),        │
+│         │       Basic Auth (experimental), trusted owner assertion          │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  PRAXIS-AI CONTAINER (Trusted application boundary)                         │
+│                                                                             │
+│  [praxis-ai proxy listener]                                                 │
+│  - Bind: 127.0.0.1:8080 in default config (override per deployment)         │
+│  - Image: ghcr.io/praxis-proxy/ai:<tag>-fips (UBI 9 minimal, UID 1001)      │
+│           ghcr.io/praxis-proxy/ai:<tag> (Alpine 3.25, user praxis)          │
+│  - Filters: identity_header_guard -> state_owner -> classify -> translate   │
+│             -> router -> guardrails / rate limit -> credential injection    │
+│  - Outbound callouts: SubRequestClient + AddressPolicy                      │
+│      * public-only by default (private needs insecure_options opt-in)       │
+│      * DNS resolved once, every address validated; no redirects             │
+│      * no ambient proxies; URL userinfo rejected                            │
+│      * credentials bound to validated origin                                │
+│                                                                             │
+│  [praxis-ai admin]                                                          │
+│  - Port: 9901/TCP  Protocol: HTTP  Encryption: None  Auth: None             │
+│  - Endpoints: /healthy, /ready, /metrics                                    │
+│  - Bind: 127.0.0.1:9901 by default; MUST stay private                       │
+│         ▲                                                                   │
+│         │ Port: 9901/TCP HTTP, plaintext, no auth (Prometheus scrape)       │
+│         │                                                                   │
+│         │ (egress below)                                                    │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  INTERNAL PLATFORM SERVICES                                                 │
+│                                                                             │
+│  [vLLM / llm-d pods / KServe LLMInferenceService]                           │
+│  - Port: config   Protocol: HTTP / HTTPS (SSE streaming)                    │
+│  - Encryption: Optional TLS 1.2/1.3 (EMS on 1.2)                            │
+│  - Auth: none / Bearer / mTLS / credential_injection                        │
+│                                                                             │
+│  [llm-d EPP]  (llmd-ext-proc feature only)                                  │
+│  - Port: config (e.g. 3001)  Protocol: gRPC Envoy ext_proc (h2c in example) │
+│  - Encryption: Optional (plaintext in example)  Auth: None                  │
+│                                                                             │
+│  [Kuadrant / Authorino MCP Gateway -> MCP servers]                          │
+│  - Port: config (8080 in tests)  Protocol: HTTP (MCP streamable)            │
+│  - Encryption: Optional TLS  Auth: forwarded `authorization` header         │
+│  - Request-named MCP servers rejected by default (#2422)                    │
+│                                                                             │
+│  [NeMo Guardrails (TrustyAI)]   Port: config  HTTP/HTTPS  per-callout auth  │
+│  [OGX (Llama Stack)]            Port: 8321 (example)  HTTP  optional TLS    │
+│  [OpenTelemetry collector]      Port: config  OTLP  optional TLS            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  DATA STORES                                                                │
+│                                                                             │
+│  [PostgreSQL]  (experimental store features)                                │
+│  - Port: 5432/TCP  Protocol: PostgreSQL wire                                │
+│  - Encryption: TLS via native-tls (OpenSSL)                                 │
+│  - Auth: client cert (cert-only profile, FIPS) or SCRAM password (full)     │
+│  - Rows scoped by tenant_id + owner_issuer + owner_subject                  │
+│                                                                             │
+│  [SQLite]  local file (not in FIPS image)                                   │
+│                                                                             │
+│  [Valkey / Redis (+ Sentinel)]                                              │
+│  - Port: 6379/TCP (26379/TCP Sentinel)  Protocol: RESP                      │
+│  - Encryption: Optional TLS (rediss://, rustls)  Auth: password             │
+│  - Purpose: token rate-limit counters, policy session store                 │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet)                                               │
+│                                                                             │
+│  [Hosted LLM providers: OpenAI, Anthropic, Azure OpenAI, AWS Bedrock,       │
+│   Vertex AI]                                                                │
+│  - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2/1.3                  │
+│  - Auth: API key / AWS SigV4 / Entra ID / GCP ADC                           │
+│                                                                             │
+│  [login.microsoftonline.com]  443/TCP HTTPS TLS  client secret              │
+│       (azure_ad token fetch, experimental)                                  │
+│  [oauth2.googleapis.com]      443/TCP HTTPS TLS  signed RS256 assertion     │
+│  [GCP metadata server]        80/TCP  HTTP  NONE  Metadata-Flavor header    │
+│       (gcp_adc, experimental)                                               │
+│  [S3-compatible storage]      443/TCP HTTPS TLS  AWS SigV4                  │
+│       (openai-files-s3 byte store)                                          │
+│  [Lakera Guard / web search / metering]  HTTPS  per-callout auth            │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. The repository has no ServiceAccount, ClusterRole, Role, or binding
+  manifests, and the proxy does not call the Kubernetes API.
+- Application-level authorization:
+  - Data-plane listeners: deployment-owned (mTLS, SPIFFE, JWT, Basic)
+  - Responses/Conversations: state_owner filter scopes every store
+    read/write/delete by (tenant, issuer, subject); mismatch returns not-found
+  - identity_header_guard: strips client-supplied identity headers
+  - MCP: forwarded authorization; policy required for request-named servers
+  - Admin endpoints: no auth; protected by network placement only
+
+Service Mesh Configuration:
+- None defined in repo (no PeerAuthentication, AuthorizationPolicy, or
+  NetworkPolicy). SPIFFE peer_identity_trust is required first in
+  provider_route chains when used.
+
+Secrets (no Kubernetes Secrets provisioned by repo; referenced via config/env/files):
+- Listener TLS cert/key (PEM file mount) - downstream TLS/mTLS; operator-provided;
+  no auto-rotate (config hot reload supported)
+- PostgreSQL client cert/key / database_url - store auth (cert-only in FIPS)
+- Upstream provider API keys / credential_injection - upstream auth
+- AWS credentials (config/env) - Bedrock and S3 SigV4 signing
+- Azure AD client secret / GCP key file (GOOGLE_APPLICATION_CREDENTIALS) -
+  token exchange; tokens cached and refreshed
+- MCP session HMAC key - in-memory, OpenSSL RAND_priv_bytes, per-process
+
+Crypto / FIPS:
+- Single rustls CryptoProvider backed by system OpenSSL, installed before any
+  TLS config; hashing/HMAC via OpenSSL EVP
+- FIPS image (Containerfile.fips): UBI 9, --features aws-sigv4-filter only,
+  dynamic link to libcrypto.so.3/libssl.so.3, cargo-fips-check + check-payload
+- PRAXIS_REQUIRE_FIPS=1: refuse to start unless OpenSSL provider, kernel and
+  crypto-policy all report FIPS; rejects non-FIPS listener TLS and filters
+- Full/standard image only: aws-lc-rs (JWT), RustCrypto sha2/hmac/md-5 and
+  ChaCha20 (sqlx SCRAM/MD5) - excluded from FIPS image
+
+Key Risks:
+- Admin port 9901 is unauthenticated plaintext; must not be exposed
+- Owner identity can be spoofed if clients reach listeners directly
+  (bypassing the upstream auth boundary)
+- llm-d EPP gRPC is plaintext with no auth in the example config
+- GCP metadata access over plaintext HTTP 80/TCP (link-local)
+- Shared upstream credentials across all callers of a filter chain

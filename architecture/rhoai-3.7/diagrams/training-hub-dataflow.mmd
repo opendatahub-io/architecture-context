@@ -1,0 +1,45 @@
+sequenceDiagram
+    participant User as User code / thub<br/>(TrainJob pod)
+    participant TH as training_hub<br/>algorithm + backend
+    participant Workers as torchrun workers<br/>(local subprocesses)
+    participant Peers as Peer pods<br/>MASTER_ADDR:MASTER_PORT<br/>c10d/NCCL plaintext
+    participant HFHub as Hugging Face Hub<br/>443/TCP HTTPS
+    participant Store as Object storage<br/>443/TCP HTTPS
+    participant Track as MLflow / W&B<br/>endpoint-defined
+    participant Kube as Kubelet / Kueue
+    participant Verl as verl subprocess<br/>+ vLLM rollout
+    participant LLM as OpenAI-compatible API<br/>443/TCP or custom
+
+    Note over User,Track: Flow 1 - Distributed SFT/OSFT with remote checkpoint mirroring
+    User->>TH: sft()/osft() (in-process)
+    TH->>Store: Write/read probe object<br/>HTTPS TLS, AWS/cloud credential chain
+    TH->>Workers: run_training() spawns torchrun<br/>TRAINING_HUB_CALLBACKS_PATH (file 0600)
+    Workers->>Workers: exec() serialized callback source
+    Workers->>Peers: Rendezvous + collectives<br/>TCP, no encryption, no auth
+    Workers->>HFHub: Model/tokenizer download<br/>TLS, optional HF token
+    HFHub-->>Workers: Weights / tokenizer
+    Workers->>Track: Metrics<br/>HTTP(S), env credentials
+    TH->>Store: Mirror checkpoints (node 0, local rank 0)<br/>4 workers, 3 retries, .upload_complete last
+
+    Note over User,Store: Flow 2 - Preemption (SIGTERM) and resume
+    Kube->>Workers: SIGTERM (preemption)
+    Workers->>Workers: Handler sets flag only
+    Workers->>Peers: all-reduce MAX(preempt flag)<br/>NCCL/Gloo, no encryption
+    Workers->>Store: Save to PVC, then upload + .upload_complete<br/>HTTPS TLS
+    Note over User,Store: Job restarts
+    TH->>Store: List prefixes with .upload_complete
+    Store-->>TH: Restore to local ckpt dir
+
+    Note over TH,Verl: Flow 3 - GRPO via verl
+    User->>TH: lora_grpo()/grpo() (verl backend)
+    TH->>Verl: subprocess.Popen (Hydra CLI)<br/>PYTHONPATH prepended with ckpt_output_dir
+    Verl->>Verl: vLLM rollout engine (in-process / Ray)
+    Verl-->>TH: stdout "step:N - metrics"
+    TH->>TH: Write training_metrics.jsonl, verl_training.log
+
+    Note over TH,LLM: Flow 4 - GEPA prompt optimization
+    User->>TH: gepa()
+    TH->>TH: gepa.optimize → litellm (in-process)<br/>sets OPENAI_API_BASE / KEY temporarily
+    TH->>LLM: Chat completions<br/>HTTPS/HTTP, Bearer OPENAI_API_KEY
+    LLM-->>TH: Responses
+    TH->>TH: Restore previous env

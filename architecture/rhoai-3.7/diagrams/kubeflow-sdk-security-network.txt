@@ -1,0 +1,164 @@
+kubeflow-sdk - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kubeflow-sdk.md (commit d931cc5, package 0.5.0)
+
+SCOPE: kubeflow-sdk is a client-side Python library (pip package `kubeflow`).
+It ships no container image, Services, Ingress, CRDs or RBAC. It runs with
+the CALLER'S identity. The only network listeners it creates are generated
+in-pod listeners in user training pods (RHAI trainers inject the code).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  USER ENVIRONMENT (Caller identity)                                      │
+│                                                                          │
+│  [kubeflow-sdk in user Python process]                                   │
+│  - Location: RHOAI workbench pod, laptop with kubeconfig, or any pod     │
+│  - Identity: kubeconfig credentials (load_kube_config) or in-cluster     │
+│    ServiceAccount token (load_incluster_config)                          │
+│  - Namespace: explicit config, kubeconfig context, or                    │
+│    /var/run/secrets/kubernetes.io/serviceaccount/namespace               │
+│         │                                                                │
+│         │ Port: 6443/TCP (or 443)                                        │
+│         │ Protocol: HTTPS                                                │
+│         │ Encryption: TLS (kubeconfig / in-cluster CA)                   │
+│         │ Auth: User token / SA token                                    │
+│         │ Ops: TrainJob/Experiment/SparkConnect CRUD, pod logs, events,  │
+│         │      ConfigMaps, Secret reads, pods/portforward                │
+│         ▼                                                                │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE                                                           │
+│                                                                          │
+│  [Kubernetes API server]                                                 │
+│  - Enforcement: kube-apiserver RBAC + owning operators' webhooks         │
+│  - The SDK does no authorization of its own                              │
+│         │                                                                │
+│         │ watch events                                                   │
+│         ▼                                                                │
+│  [Kubeflow Trainer controller (ODH)]  [Katib]  [Spark Operator]          │
+│         │                                                                │
+│         │ Port: 28080/TCP (configurable metrics_port, 1024-65535)        │
+│         │ Protocol: HTTP                                                 │
+│         │ Encryption: NONE                                               │
+│         │ Auth: NONE                                                     │
+│         │ Target: pod IP (no Service created)                            │
+│         ▼                                                                │
+├─────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACE (Data Science Project)                                   │
+│                                                                          │
+│  [Training pod, rank-0] (generated code from kubeflow.trainer.rhai)      │
+│  - Listener: 0.0.0.0:28080 HTTP JSON progression metrics, unauthenticated│
+│  - SIGTERM handler: JIT checkpoint upload to S3                          │
+│  - Env: EVERY key of Data Connection Secret via secretKeyRef             │
+│  - Annotations: trainer.opendatahub.io/progression-tracking,             │
+│    metrics-port, metrics-poll-interval                                   │
+│         │                                                                │
+│         │ Port: 8234/TCP (localhost only)                                │
+│         │ Protocol: HTTP (OpenAI-compatible /v1/*)                       │
+│         │ Encryption: NONE   Auth: NONE (loopback binding)               │
+│         ▼                                                                │
+│  [vllm-sidecar] (speculator DATA_ONLY / ONLINE modes)                    │
+│                                                                          │
+│  [Training pod] ──► [Trainer status endpoint KUBEFLOW_TRAINER_SERVER_URL]│
+│         Port: controller-defined   Protocol: HTTPS POST                  │
+│         Encryption: TLS, CA from KUBEFLOW_TRAINER_SERVER_CA_CERT         │
+│                     (falls back to system trust store)                   │
+│         Auth: Bearer projected SA token (cached 300 s)                   │
+│         Limits: 1 call / 5 s, max 256 metrics per payload                │
+│                                                                          │
+│  [Spark Connect server] (created by Spark Operator from SparkConnect CR) │
+│         ▲                                                                │
+│         │ Port: 15002/TCP                                                │
+│         │ Protocol: gRPC (sc://<svc>.<ns>.svc:15002)                     │
+│         │ Encryption: NONE (default)                                     │
+│         │ Auth: NONE (namespace network reachability)                    │
+│         │ Out-of-cluster: kubectl port-forward via API server (6443 TLS) │
+│  [kubeflow-sdk SparkClient / PySpark Connect client]                     │
+│                                                                          │
+│  [Model Registry]  ◄── kubeflow-sdk (kubeflow.hub)                       │
+│         Port: 443/TCP (8080 for http://)   Protocol: HTTPS / HTTP        │
+│         Encryption: TLS when is_secure (custom_ca optional)              │
+│         Auth: Bearer user_token                                          │
+│         Enforcement: Model Registry / kube-rbac-proxy                    │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                       │
+│                                                                          │
+│  [S3-compatible storage (AWS_S3_ENDPOINT)]                               │
+│  - Port: 443/TCP HTTPS, TLS (verify_cloud_storage_ssl=False disables     │
+│    certificate verification; only a warning is logged)                   │
+│  - Auth: AWS access keys from Data Connection Secret                     │
+│  - Callers: training pod (checkpoints), SDK (hub.upload_artifact)        │
+│                                                                          │
+│  [OCI registry]  443/TCP HTTPS, TLS, registry creds (hub.upload_artifact)│
+│                                                                          │
+│  [PyPI https://pypi.org/simple]  443/TCP HTTPS, TLS, no auth             │
+│  - pip install inside training pods; override DEFAULT_PIP_INDEX_URLS     │
+│    for disconnected clusters                                             │
+│                                                                          │
+│  [HuggingFace Hub]  443/TCP HTTPS, TLS, HF_TOKEN optional                │
+│  - Verifier model config download (speculator training)                  │
+│                                                                          │
+│  [raw.githubusercontent.com / github.com]  443/TCP HTTPS, TLS, no auth   │
+│  - Container backend runtime YAMLs (local use only)                      │
+│                                                                          │
+│  [External vLLM endpoint (vllm_endpoint)]  user-defined port (e.g. 8000) │
+│  - HTTP, no encryption by default, no auth (speculator OFFLINE/DATA_ONLY)│
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- The SDK defines NO ClusterRoles, Roles or bindings.
+- Caller permissions needed (inferred from API calls):
+  - trainer.kubeflow.org: trainjobs (create, get, list, delete)
+                          trainingruntimes (get, list)
+                          clustertrainingruntimes (get, list) - CLUSTER scope
+  - kubeflow.org: experiments (create, get, list, delete), trials (list)
+  - sparkoperator.k8s.io: sparkconnects (create, get, list, delete)
+  - core: pods, pods/log (get, list); events (list); configmaps (get);
+          secrets (get) - for RHAI S3 Data Connections
+  - core: pods/portforward (create) - out-of-cluster Spark access
+
+Service Mesh Configuration:
+- None. The SDK sets no PeerAuthentication, AuthorizationPolicy or
+  NetworkPolicy. Network isolation of training pods depends on platform
+  NetworkPolicy, if any.
+
+Secrets:
+- <data_connection_name> (Opaque) - RHOAI Data Connection with S3 creds
+  (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_S3_ENDPOINT, ...). Every key
+  is mounted as a secretKeyRef env var in the trainer container. Provisioned
+  by user / RHOAI Dashboard. No auto-rotation. Values are never copied into
+  the CR.
+- HF_TOKEN (env var) - HuggingFace access for gated verifier models. User.
+- Projected SA token (KUBEFLOW_TRAINER_SERVER_TOKEN path) - Bearer token for
+  status push. Kubelet rotation; SDK caches 300 s.
+- KUBEFLOW_TRAINER_SERVER_CA_CERT (file path) - CA bundle for status
+  endpoint TLS. Controller-managed.
+- Model Registry user_token (constructor argument) - Bearer auth. User.
+
+Authentication & Authorization:
+- Kubernetes API (outbound): kubeconfig / SA token; kube-apiserver RBAC +
+  operator webhooks; caller's namespace RBAC.
+- Trainer status endpoint (outbound POST): Bearer projected SA token, TLS
+  with CA pinning; enforced by Kubeflow Trainer controller.
+- Model Registry (outbound): Bearer user_token; Model Registry RBAC.
+- In-pod progression metrics (:28080 GET): NO AUTH. Read-only training
+  progress JSON, reachable from any pod that can route to the training pod.
+- In-pod vLLM sidecar (localhost:8234): no auth; loopback binding only.
+
+Crypto / FIPS:
+- Pure Python wheel; no compiled code, no image. FIPS posture is inherited
+  from the consuming workbench or training image.
+- No custom TLS settings (min version / ciphers); uses requests/urllib3,
+  kubernetes client and botocore defaults (Python ssl -> system OpenSSL).
+- Risk areas: verify_cloud_storage_ssl=False; plaintext HTTP metrics server,
+  vLLM sidecar and Spark Connect gRPC.
+
+Security Findings / Risks:
+1. Unauthenticated, unencrypted metrics listener on 0.0.0.0:28080 in
+   training pods (code injected by SDK).
+2. All Data Connection Secret keys are exposed to training code as env vars;
+   caller needs secrets:get in the namespace.
+3. Spark Connect gRPC 15002 is plaintext and unauthenticated.
+4. S3 TLS verification can be disabled by user option.
+5. Hidden internet egress: PyPI (training pods) and GitHub raw content
+   (local container backend); must be overridden for disconnected clusters.
+
+Not shipped (CI only): seaweedfs S3 backend (8333/9333/8080),
+hack/Dockerfile.spark-e2e-runner (python:3.11-slim), SparkConnect CRD fixture.

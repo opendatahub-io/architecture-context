@@ -1,0 +1,136 @@
+KSERVE-AUTOGLUON-SERVER - SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kserve-autogluon-server.md
+Commit: 3edb3122c958506fbafe997e0e1d597b187fb736 (branch rhoai-3.7)
+Image:  quay.io/rhoai/odh-kserve-autogluon-server-rhel9 (Dockerfile.konflux.autogluon)
+
+Scope: this component ships only a model-serving runtime image. It defines no
+Service, Ingress, Route, NetworkPolicy, RBAC or CRDs. Exposure, TLS and auth
+are provided by the platform (KServe controller + odh-model-controller).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [External Client]                                                      │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (platform-terminated)                         │
+│         │ Auth: Platform token (enforced at ingress, not in-pod)        │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  PLATFORM INGRESS (configured outside this repo)                        │
+│                                                                         │
+│  [Route / Gateway HTTPRoute]                                            │
+│  - Configured by: KServe controller, odh-model-controller               │
+│  - AuthN/AuthZ: platform (e.g. kube-rbac-proxy or Authorino)            │
+│         │                                                               │
+│         │ Port: 80/TCP -> targetPort 8080                               │
+│         │ Protocol: HTTP                                                │
+│         │ Encryption: None at container (platform may add TLS)          │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL                                                       │
+│                                                                         │
+│  [Service: <isvc>-predictor]  ClusterIP 80/TCP -> 8080 (KServe-created) │
+│         │                                                               │
+│         │ Port: 8080/TCP (REST)  |  8081/TCP (gRPC, enabled by default) │
+│         │ Protocol: HTTP         |  gRPC (HTTP/2)                       │
+│         │ Encryption: None (plaintext in-pod)                           │
+│         │ Auth: None (no auth middleware in kserve SDK/autogluonserver) │
+│         ▼                                                               │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │ Namespace: <user-namespace>   (tenant boundary: per ISVC)          │  │
+│  │                                                                   │  │
+│  │ [Predictor Pod]                                                   │  │
+│  │  init: storage-initializer -> writes /mnt/models                  │  │
+│  │  kserve-container: python -m autogluonserver                      │  │
+│  │   - Args: --model_name={{.Name}} --model_dir=/mnt/models          │  │
+│  │           --http_port=8080                                        │  │
+│  │   - USER 1001, runAsNonRoot, capabilities drop ALL,               │  │
+│  │     allowPrivilegeEscalation=false                                │  │
+│  │   - Resources: requests = limits = 1 CPU / 2Gi                    │  │
+│  │   - No Kubernetes API calls                                       │  │
+│  │   - Endpoints (8080): /, /metrics, /v1/models[/{m}][:predict|     │  │
+│  │     :explain], /v2/health/{live,ready}, /v2/models/{m}[/ready|    │  │
+│  │     /infer], /v2/repository/models/{m}/{load,unload}              │  │
+│  │   - gRPC (8081): inference.GRPCInferenceService (not declared as  │  │
+│  │     a container port in the runtime manifest)                     │  │
+│  │                                                                   │  │
+│  │  !! RISK: AutoGluon predictors are pickled; Tabular/TimeSeries    │  │
+│  │     Predictor.load unpickles them. Write access to the bucket/PVC │  │
+│  │     behind storageUri = arbitrary code execution in the pod.      │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  Other in-cluster callers (no auth, plaintext):                         │
+│   - Prometheus / user-workload monitoring -> 8080/TCP /metrics          │
+│   - InferenceGraph router / transformers  -> 8080/TCP or 8081/TCP       │
+│         │                                                               │
+│         │ Egress (storage-initializer, or Storage.download in-process   │
+│         │ when model_dir is a remote URI)                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS 1.2+ (client default; verify on by default)   │
+│         │ Auth: storage credentials from env / mounted secret           │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (model storage)                                      │
+│                                                                         │
+│  [S3-compatible object store]  443/TCP HTTPS TLS                        │
+│   - Auth: AWS keys / IRSA env                                           │
+│   - TLS knobs: S3_VERIFY_SSL (false disables verification),             │
+│     AWS_CA_BUNDLE, CA_BUNDLE_CONFIGMAP_NAME                             │
+│  [GCS / Azure Blob / Azure File]  443/TCP HTTPS TLS                     │
+│   - Auth: service-account creds / AZ_CLIENT_SECRET                      │
+│  [HDFS / WebHDFS, HTTP(S), Git, HF Hub]  port varies, HTTP(S)           │
+│   - Encryption: depends on URI                                          │
+│   - Auth: HDFS_SECRET_DIR, GIT_PASSWORD, tokens                         │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. The model server makes no Kubernetes API calls.
+- No ClusterRoles, Roles or bindings are shipped by this component.
+- KServe RBAC in config/rbac/ belongs to the RHOAI kserve controller component.
+
+Authentication & Authorization:
+- All REST endpoints on 8080 (GET, POST): no in-process auth.
+  Enforcement point: platform ingress (kube-rbac-proxy or Authorino via
+  KServe / odh-model-controller).
+- gRPC on 8081: unauthenticated in-pod.
+- Gap: unauthenticated in-cluster access unless a NetworkPolicy or auth proxy
+  is configured. No NetworkPolicy is defined in this repo.
+
+Service Mesh Configuration:
+- None defined in this repository.
+
+Secrets:
+- Storage credentials (env / mounted) - AWS_ACCESS_KEY_ID, AZ_CLIENT_SECRET,
+  GIT_PASSWORD, HDFS_SECRET_DIR. Provisioned by user, injected by KServe
+  controller via ISVC service account / storage secret. No auto-rotation.
+- CA bundle (ConfigMap mount, cabundle.crt via CA_BUNDLE_CONFIGMAP_NAME) -
+  custom CA for S3 TLS verification. Provisioned by platform/user. No rotation.
+
+TLS / Crypto:
+- Server side: no TLS (plain HTTP and gRPC).
+- Client side (S3): botocore defaults, optional custom CA; S3_VERIFY_SSL=false
+  disables verification.
+- Libraries: Python ssl (system OpenSSL), cryptography==48.0.0 (OpenSSL-backed),
+  pyjwt (declared by kserve SDK, unused here).
+- FIPS: no explicit opt-in. Posture depends on the AIPCC/UBI9 base image
+  OpenSSL (registry.redhat.io/rhai/base-image-cpu-rhel9@sha256:1184257...)
+  and on native wheels linking to it.
+
+Build / Supply Chain:
+- Hermetic Konflux build: Hermeto pip prefetch of hash-pinned
+  autogluon-all-requirements.txt (181 packages / 350 hashes).
+- No RPM lock file (no RPMs installed; microdnf lines commented out).
+- Risks:
+  - PipelineRun references Dockerfiles/autogluon.Dockerfile.konflux, which
+    does not exist; real file is Dockerfile.konflux.autogluon.
+  - Only a pull-request pipeline exists (no on-push pipeline on this branch).
+  - Index URL pins RHOAI 3.5-EA2 channel while building for 3.7.
+  - venv activation does not persist across RUN layers.
+
+Multi-Tenancy:
+- Tenant boundary: per namespace / per InferenceService.
+- Deployment model: single-tenant, one pod serves one model (or one
+  model-repository directory).

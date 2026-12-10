@@ -1,0 +1,151 @@
+workbenches-operator — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/workbenches-operator.md (rhoai-3.7 @ 8c75045)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  USER ZONE (Authenticated cluster users)                                     │
+│                                                                              │
+│  [User / Dashboard]                                                          │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS                                                    │
+│         │ Auth: User token (create/update kubeflow.org/v1 Notebook)          │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [kube-apiserver]                                                            │
+│  - Port: 6443/TCP HTTPS, TLS 1.2+                                            │
+│  - AuthN/AuthZ: token + RBAC                                                 │
+│  - Calls mutating webhooks (failurePolicy: Fail, timeout 5s,                 │
+│    no namespaceSelector / objectSelector → cluster-wide)                     │
+│         │                                                                    │
+│         │ Port: 443/TCP (Service) → 9443/TCP (pod)                           │
+│         │ Protocol: HTTPS (AdmissionReview)                                  │
+│         │ Encryption: TLS, cluster APIServer TLS profile                     │
+│         │ Server cert: workbenches-operator-controller-webhook-cert          │
+│         │   (OpenShift service-CA; cert-manager fallback)                    │
+│         │ Auth: CA bundle server verification only (no client auth)          │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  APPLICATIONS NAMESPACE (redhat-ods-applications on RHOAI)                   │
+│                                                                              │
+│  [Service: workbenches-operator-webhook-service]                             │
+│  - Type: ClusterIP, 443/TCP → 9443                                           │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [workbenches-operator pod] (Deployment, 1 replica, leader election off)     │
+│  - ServiceAccount: workbenches-operator-controller-manager                   │
+│  - Security: UID 65532, runAsNonRoot, read-only root FS, drop ALL,           │
+│    seccomp RuntimeDefault, /tmp emptyDir 256Mi                               │
+│  - Listeners:                                                                │
+│    * 9443/TCP HTTPS  /workbenches-connection-notebook                        │
+│                      /workbenches-hardware-profile                           │
+│                      Auth: none (kube-apiserver caller)                      │
+│    * 8443/TCP HTTPS  /metrics                                                │
+│                      Auth: TokenReview + SubjectAccessReview                 │
+│                      Cert: controller-runtime self-signed                    │
+│    * 8081/TCP HTTP   /healthz, /readyz — plaintext, no auth (kubelet)        │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+ (client-go)                                   │
+│         │ Auth: ServiceAccount token                                         │
+│         │ Calls: reconcile/SSA apply/GC, watches, discovery,                 │
+│         │        SubjectAccessReview (connection webhook),                   │
+│         │        GET Secret / HardwareProfile / ResourceClaimTemplate,       │
+│         │        Events, APIServer TLS profile reads                         │
+│         ▼                                                                    │
+│  [kube-apiserver] ──► Operands SSA-applied into this namespace:              │
+│     kf-notebook-controller, odh-notebook-controller, notebook ImageStreams,  │
+│     workspaces-controller + workspacekinds (only if workbenchesV2 Managed)   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING NAMESPACES                                                       │
+│                                                                              │
+│  [Prometheus] openshift-monitoring, openshift-user-workload-monitoring,      │
+│               redhat-ods-monitoring, opendatahub-monitoring                  │
+│         │ Port: 8443/TCP  Protocol: HTTPS  Encryption: TLS                   │
+│         │ Auth: Bearer token (TokenReview + SAR)                             │
+│         ▼                                                                    │
+│  [workbenches-operator /metrics] (no Service/ServiceMonitor shipped)         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACES (tenant boundary)                                           │
+│                                                                              │
+│  [Notebook CRs] mutated by webhooks                                          │
+│  [Connection Secrets] same-namespace only; existence check + user SAR        │
+│  User-facing notebook ingress (HTTPRoutes on data-science-gateway +          │
+│  kube-rbac-proxy) is created by operands, NOT by this operator               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+NetworkPolicy (workbenches-operator-allow-ports):
+- Ingress 8443/TCP: only from monitoring namespaces listed above
+- Ingress 8081/TCP, 9443/TCP: port-only (any source)
+- Egress: allow all (egress: [{}])
+
+RBAC Summary (SA: workbenches-operator-controller-manager):
+- ClusterRole: workbenches-operator-manager-role (via ClusterRoleBinding)
+  - "": configmaps, secrets, serviceaccounts, services — full CRUD + watch
+  - "": namespaces — create, get, list, patch, update, watch
+  - "": events — create, patch
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations — full CRUD
+  - apiextensions.k8s.io: customresourcedefinitions — create, get, list, patch, update, watch
+  - apps: deployments — full CRUD
+  - authorization.k8s.io: subjectaccessreviews — create
+  - cert-manager.io: clusterissuers — create, get, patch
+  - components.platform.opendatahub.io: workbenches (full), /status (get, patch, update), /finalizers (update)
+  - config.openshift.io: apiservers — get, list, watch
+  - coordination.k8s.io: leases — full CRUD
+  - image.openshift.io: imagestreams — full CRUD
+  - infrastructure.opendatahub.io: hardwareprofiles — get
+  - kubeflow.org: notebooks — full CRUD; workspacekinds — create, delete, list, patch
+  - monitoring.coreos.com: servicemonitors — full CRUD
+  - networking.k8s.io: networkpolicies — full CRUD
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings — full CRUD
+  - resource.k8s.io: resourceclaimtemplates — get
+- ClusterRole: workbenches-operator-manager-rbac-escalate-role
+  - rbac.authorization.k8s.io clusterroles — bind, escalate
+    (resourceNames limited to 24 hand-maintained operand roles)
+- Role: workbenches-operator-leader-election-role (operator ns)
+  - configmaps, leases — full CRUD; events — create, patch
+- Role: workbenches-operator-webhook-tls-role (operator ns)
+  - cert-manager.io certificates — create, get, patch
+
+Admission Webhooks (MutatingWebhookConfiguration):
+- connection-notebook.opendatahub.io → /workbenches-connection-notebook
+  - Notebook CREATE/UPDATE, failurePolicy Fail, timeout 5s, sideEffects None
+  - Annotation opendatahub.io/connections (max 4096 B, max 32 refs)
+  - Denies cross-namespace Secret refs, missing Secrets, and refs failing user SAR (get secrets)
+- hardwareprofile-notebook-injector.opendatahub.io → /workbenches-hardware-profile
+  - Notebook CREATE/UPDATE, failurePolicy Fail, timeout 5s, sideEffects NoneOnDryRun
+  - Reads HardwareProfile cross-namespace with operator identity (no user SAR)
+  - Injects resources, nodeSelector, tolerations, kueue.x-k8s.io/queue-name, DRA claim hwp-dra
+- Conversion webhook (/convert) for notebooks.kubeflow.org: NOT active (patch commented out)
+
+TLS Posture:
+- Metrics + webhook servers follow the OpenShift APIServer TLS security profile
+  and adherence policy; startup aborts if posture is unknowable
+- SecurityProfileWatcher restarts the pod on profile change
+- Off-OpenShift fallback: TLS 1.2 min, Mozilla Intermediate ECDHE-AEAD suites
+- HTTP/2 disabled by default
+- Note: Old/Custom profile can enable non-RC4 InsecureCipherSuites (CBC/3DES) — FIPS review item
+- Webhook TLS provider detection: OpenShift service-CA → cert-manager → none
+  (none ⇒ operator deletes its own MWC to avoid a dangling fail-closed hook)
+
+Secrets:
+- workbenches-operator-controller-webhook-cert (kubernetes.io/tls) — webhook serving cert,
+  mounted at /tmp/k8s-webhook-server/serving-certs; service-CA (or cert-manager);
+  auto-rotated, reloaded by controller-runtime cert watcher
+- User connection Secrets (Opaque, user namespaces) — referenced via envFrom;
+  existence check only, content never read
+
+FIPS / Build:
+- CGO_ENABLED=1, -tags strictfipsruntime, dynamic linking
+- Base: ubi10/ubi-minimal:10.2 (digest-pinned), builder ubi10/go-toolset:1.26.10
+- Hermetic Konflux build, gomod prefetch, 4 architectures
+
+Service Mesh: Not used by this component.
+
+Key Risks:
+- failurePolicy Fail + single replica ⇒ Notebook CREATE/UPDATE blocked cluster-wide when operator is down
+- Broad RBAC (RBAC objects, webhook configs, CRDs, Secrets) — escalation bounded by named bind/escalate list
+- Operand params default to community quay.io/opendatahub/* images; product relies on RELATED_IMAGE_* injection

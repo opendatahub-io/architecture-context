@@ -1,0 +1,237 @@
+SPARK-OPERATOR (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/spark-operator.md
+Repo:   red-hat-data-services/spark-operator @ cecfebb (branch rhoai-3.7, VERSION v2.6.0-rc.0)
+Images: quay.io/rhoai/odh-spark-operator-rhel9 (controller + webhook)
+        quay.io/rhoai/odh-spark-operator-module-rhel9 (module controller)
+
+No Ingress, Route or Gateway is shipped. Every surface below is cluster-internal.
+The controller can create Spark UI Ingresses only if --ingress-url-format is set
+(the RHOAI overlay leaves it unset).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE (Trusted)                                             │
+│                                                                              │
+│  [kube-apiserver]  6443/TCP HTTPS, TLS 1.2+, RBAC enforcement                │
+│  [apiservers.config.openshift.io/cluster]  cluster TLS security profile      │
+│  [OpenShift service-CA]  issues metrics serving certs                        │
+│        ▲                         │                                           │
+│        │ 6443/TCP HTTPS          │ Admission callback                        │
+│        │ TLS 1.2+                │ Port: 443/TCP (Svc) → 9443/TCP (pod)      │
+│        │ Auth: SA tokens         │ Protocol: HTTPS                           │
+│        │ (module, controller,    │ Encryption: TLS per cluster profile       │
+│        │  webhook, driver)       │   (fallback TLS 1.2 / Mozilla Interm.)    │
+│        │                         │ Server cert: self-signed CA, RSA-2048,    │
+│        │                         │   10-year validity                        │
+│        │                         │ Client auth: none (CA bundle trust only)  │
+│        │                         │ failurePolicy: Fail (all webhooks)        │
+│        │                         ▼                                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  PLATFORM OPERATOR + MODULE (namespace set by platform operator)             │
+│                                                                              │
+│  [rhods-operator / opendatahub-operator]                                     │
+│  - Creates SparkOperator/default-sparkoperator (cluster-scoped singleton)    │
+│  - Injects APPLICATIONS_NAMESPACE, ODH_MODULE_OPERATOR_PLATFORM_TYPE,        │
+│    RELATED_IMAGE_ODH_SPARK_OPERATOR_IMAGE into the module                    │
+│                                                                              │
+│  [spark-operator-module]                       *** HIGH PRIVILEGE ***         │
+│  - ServiceAccount: spark-operator-module-controller-manager                  │
+│  - Port: 8081/TCP HTTP (healthz/readyz only; no metrics, no webhook)         │
+│  - Egress: 6443/TCP HTTPS to kube-apiserver, SSA field owner                 │
+│    spark-operator-module-controller                                          │
+│  - Renders /opt/manifests-template/config/overlays/rhoai into                │
+│    redhat-ods-applications                                                   │
+│  - ClusterRole has bind/escalate + full CRD and webhook-config CRUD          │
+│    → compromise ≈ cluster-admin                                              │
+│        │                                                                     │
+│        │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+               │
+│        │ Auth: SA token   Action: SSA apply CRDs, RBAC, Deployments,         │
+│        │ Services, NetworkPolicies, webhook configs, PodMonitors             │
+│        ▼                                                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: redhat-ods-applications                                 │
+│  NetworkPolicies (podSelector app.kubernetes.io/name: spark-operator):       │
+│   - spark-operator-allow-metrics : ingress 8080, 8443 from monitoring ns;    │
+│                                    8081 from anywhere (kubelet)              │
+│   - spark-operator-allow-webhook : ingress 9443 from anywhere                │
+│   - spark-operator-allow-egress  : egress ALLOW ALL ([{}])                   │
+│                                                                              │
+│  [spark-operator-controller]  (args: controller start)                       │
+│  - ServiceAccount: spark-operator-controller                                 │
+│  - 8080/TCP /metrics HTTPS (service-CA cert                                  │
+│    spark-operator-controller-metrics-certs) - NO authn/authz                 │
+│  - 8081/TCP /healthz /readyz HTTP, no auth                                   │
+│  - Watches ALL namespaces (--namespaces= empty)                              │
+│  - Runs spark-submit in-pod (Java 17, PySpark 4.2.1, catatonit, UID 185)     │
+│  - Leader lease: spark-operator-controller-lock                              │
+│                                                                              │
+│  [spark-operator-webhook]  (args: webhook start)                             │
+│  - ServiceAccount: spark-operator-webhook                                    │
+│  - Service spark-operator-webhook-svc 443/TCP → 9443/TCP HTTPS               │
+│  - 8080/TCP /metrics HTTPS (service-CA cert                                  │
+│    spark-operator-webhook-metrics-certs) - NO authn/authz                    │
+│  - 8081/TCP probes HTTP                                                      │
+│  - Generates + stores CA/server cert in Secret spark-operator-webhook-certs  │
+│  - Patches CA bundle into mutating-/validating-webhook-configuration         │
+│  - Leader lease: spark-operator-webhook-lock                                 │
+│        │                                         ▲                           │
+│        │ 6443/TCP HTTPS, SA token                │ Port: 8080/TCP HTTPS      │
+│        │ create driver pod, ConfigMaps,          │ TLS (service-CA,          │
+│        │ Services, PDBs, NetworkPolicies         │  serverName               │
+│        ▼  (via kube-apiserver)                   │  spark-operator-*-metrics │
+│                                                  │  .redhat-ods-applications │
+│                                                  │  .svc)                    │
+│                                                  │ Auth: NONE                │
+│                                     [OpenShift Monitoring Prometheus]        │
+│                                     (policy-group: monitoring namespaces)    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  JOB NAMESPACES (tenant boundary = namespace)                                │
+│  Admission scope: namespaceSelector kubernetes.io/metadata.name In           │
+│    spec.spark.jobNamespaces (default ["default"])                            │
+│  Operand NetworkPolicies created at runtime (OperandNetworkPolicy=true)      │
+│                                                                              │
+│  [Spark driver pod]                                                          │
+│  - Driver SA (spark-operator-spark ships only in operator namespace;         │
+│    tenants supply their own SA/Role in job namespaces)                       │
+│  - 6443/TCP HTTPS to kube-apiserver: creates executor pods                   │
+│  - 4040/TCP Spark UI via <app>-ui-svc (HTTP, no TLS, no auth)                │
+│        │                                                                     │
+│        │ Port: 7078, 7079/TCP   Protocol: Spark RPC / block manager          │
+│        │ Encryption: NONE       Auth: NONE (NetworkPolicy only)              │
+│        ▼                                                                     │
+│  [Spark executor pods]                                                       │
+│                                                                              │
+│  [SparkConnect server pod]  (per SparkConnect CR)                            │
+│  - Service ports 15002 gRPC / 7078 Spark RPC / 4040 UI                       │
+│        ▲                                                                     │
+│        │ Port: 15002/TCP   Protocol: gRPC                                    │
+│        │ Encryption: NONE  Auth: NONE (NetworkPolicy only)                   │
+│        │                                                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  WORKBENCH NAMESPACES (label opendatahub.io/dashboard=true)                  │
+│                                                                              │
+│  [Workbench pod - PySpark Connect client]                                    │
+│  - Any workbench pod in any dashboard-labeled namespace is admitted by the   │
+│    static spark-operator-allow-internal policy                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL / ARBITRARY EGRESS                                                 │
+│                                                                              │
+│  [User dependency URLs, object stores]                                       │
+│  - Reached by in-pod spark-submit, any port, HTTP/HTTPS, user-defined auth   │
+│  - Permitted by spark-operator-allow-egress (allow all)                      │
+│                                                                              │
+│  [REST submitter service]  OPTIONAL, disabled (RestSubmitter=false)          │
+│  - HTTPS, TLS min 1.2 + cluster profile, optional mTLS client cert           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Static operand policy (redhat-ods-applications):
+- spark-operator-allow-internal
+  podSelector: sparkoperator.k8s.io/launched-by-spark-operator: "true"
+  - 7078/7079/4040 from same namespace and OpenShift ingress
+  - 15002 from same namespace and workbench pods in
+    opendatahub.io/dashboard=true namespaces
+
+Admission Webhooks (all failurePolicy: Fail, Service 443 → 9443):
+- Mutating  /mutate--v1-pod  (Pod CREATE; objectSelector
+            sparkoperator.k8s.io/launched-by-spark-operator=true). Injects owner ref,
+            volumes, env, ConfigMaps, affinity, tolerations, security contexts,
+            sidecars, init containers, GPU limits, hostNetwork, etc.
+- Mutating  /mutate-sparkoperator-k8s-io-v1beta2-sparkapplication
+- Mutating  /mutate-sparkoperator-k8s-io-v1beta2-scheduledsparkapplication
+- Mutating  /mutate-sparkoperator-k8s-io-v1alpha1-sparkconnect
+- Validating /validate-sparkoperator-k8s-io-v1beta2-sparkapplication
+            (optional ResourceQuota enforcement, off by default)
+- Validating /validate-sparkoperator-k8s-io-v1beta2-scheduledsparkapplication
+- Validating /validate-sparkoperator-k8s-io-v1alpha1-sparkconnect
+- Conversion /convert (declared via kubebuilder patch; inclusion in RHOAI CRDs
+            not extracted)
+
+RBAC Summary (ClusterRoles):
+- spark-operator-controller  (SA spark-operator-controller)
+  - core: pods (create, delete, get, list, update, watch)
+  - core: configmaps (create, get, list, patch, update, watch)
+  - core: services (create, delete, get, list, patch, update, watch)
+  - core, events.k8s.io: events (create, patch, update)
+  - apiextensions.k8s.io: customresourcedefinitions (get)
+  - extensions, networking.k8s.io: ingresses (create, delete, get, update)
+  - networking.k8s.io: networkpolicies (create, delete, get, list, patch,
+    update, watch) [RHOAI patch]
+  - policy: poddisruptionbudgets (create, delete, get, list, watch)
+  - sparkoperator.k8s.io: sparkapplications (create, delete, get, list, watch)
+  - sparkoperator.k8s.io: scheduledsparkapplications, sparkconnects
+    (get, list, watch)
+  - sparkoperator.k8s.io: */status, */finalizers (update)
+- spark-operator-webhook  (SA spark-operator-webhook)
+  - core: pods (list, watch); resourcequotas (list)
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations
+    (get, list, update, watch)
+  - sparkoperator.k8s.io: sparkapplications, scheduledsparkapplications
+    (get, list, watch)
+- spark-operator-tls-profile  (SAs spark-operator-controller, spark-operator-webhook)
+  - config.openshift.io: apiservers (get [resourceName cluster], list, watch)
+- spark-operator-module-manager-role  (SA spark-operator-module-controller-manager)
+  - core: configmaps, serviceaccounts, services (full CRUD); namespaces (read);
+    events (create, patch, update)
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations (full CRUD)
+  - apiextensions.k8s.io: customresourcedefinitions (create, get, list, patch,
+    update, watch)
+  - apps: deployments (full CRUD)
+  - cert-manager.io: certificates, issuers (full CRUD) [unused on RHOAI]
+  - components.platform.opendatahub.io: sparkoperators (+status, +finalizers)
+  - coordination.k8s.io: leases (full CRUD)
+  - monitoring.coreos.com: podmonitors (full CRUD)
+  - networking.k8s.io: networkpolicies (create, delete, get, list, patch, watch)
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles,
+    rolebindings (full CRUD)
+  - rbac.authorization.k8s.io: clusterroles, roles (bind, escalate)  <-- escalation path
+- User-facing: spark-operator-{sparkapplication,scheduledsparkapplication}-{editor,viewer}-role
+
+Namespaced Roles:
+- spark-operator-controller (redhat-ods-applications): leases create/get/update
+- spark-operator-webhook (redhat-ods-applications): events; secrets create,
+  get/update limited by resourceNames to spark-operator-webhook-certs; leases
+- spark-operator-module-leader-election-role (module namespace): leases, events
+- spark-role (redhat-ods-applications, SA spark-operator-spark): pods, configmaps,
+  PVCs, services full CRUD + deletecollection
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy. Isolation relies on
+  Kubernetes NetworkPolicy and kube-apiserver RBAC.
+
+Secrets:
+- spark-operator-webhook-certs (Opaque) - webhook CA cert/key + server cert/key PEM;
+  self-generated by webhook process, RSA-2048, 10-year validity; NOT auto-rotated
+  (regenerated only if absent/invalid)
+- spark-operator-controller-metrics-certs (kubernetes.io/tls) - OpenShift service-CA,
+  auto-rotated
+- spark-operator-webhook-metrics-certs (kubernetes.io/tls) - OpenShift service-CA,
+  auto-rotated
+- Submitter mTLS cert/key/CA files (optional, manual, not rotated)
+
+TLS / FIPS:
+- Controller + webhook apply cluster TLS profile (min version, ciphers, curves) to
+  webhook server, metrics server and REST submitter client; restart on change.
+  Fallback: TLS 1.2 (non-OpenShift) / Mozilla Intermediate ciphers; Forbidden or
+  malformed profile → fail startup.
+- Module controller: no TLS config of its own (plain-HTTP probes; default client-go
+  TLS to API server).
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, tags distro,strictfipsruntime
+  (both images); OpenSSL from RHEL 9.8 AIPCC base / ubi9-minimal-pqc base.
+- Notes: crypto/md5 used for name hashing (non-security); ChaCha20-Poly1305 in
+  fallback cipher list (not FIPS-approved); no InsecureSkipVerify found.
+
+Key Security Observations:
+1. /metrics on 8080 is HTTPS but unauthenticated (no FilterProvider); only the
+   allow-metrics NetworkPolicy restricts access.
+2. SparkConnect gRPC 15002 has no TLS and no app-level auth; reachable by any
+   workbench pod in any dashboard-labeled namespace.
+3. Spark driver/executor RPC (7078/7079) and UI (4040) are plaintext.
+4. Operator pods have allow-all egress (needed for spark-submit dependency fetch).
+5. Controller watches all namespaces, but admission only covers jobNamespaces:
+   SparkApplications outside jobNamespaces are reconciled without pod
+   defaulting/validation (inferred, not runtime-verified).
+6. Webhook PKI is a 10-year self-signed CA with no rotation, separate from the
+   auto-rotated service-CA used for metrics.
+7. Module ServiceAccount is effectively cluster-admin (bind/escalate, CRDs,
+   webhook configurations).
+8. params.env still references quay.io/opendatahub/spark-operator:v2.5.1; correct
+   image depends on RELATED_IMAGE_ODH_SPARK_OPERATOR_IMAGE being injected.

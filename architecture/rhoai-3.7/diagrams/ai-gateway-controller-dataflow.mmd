@@ -1,0 +1,58 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client / User
+    participant GW as MaaS Gateway (Envoy)<br/>openshift-ingress 443/TCP
+    participant Pre as payload-pre-processing<br/>ExtProc 9004/TCP gRPC TLS
+    participant Authz as Authorino<br/>50051/TCP gRPC
+    participant Post as payload-processing<br/>post-auth ExtProc 9004/TCP
+    participant Nemo as NeMo Guardrails<br/>443/TCP kube-rbac-proxy
+    participant Prov as External LLM Provider<br/>443/TCP HTTPS
+    participant AGC as ai-gateway-controller
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Proxy as maas-consumer-portal-auth-proxy<br/>4180/TCP HTTPS
+    participant IdP as OIDC Issuer<br/>443/TCP
+    participant Portal as maas-portal Service<br/>8443/TCP HTTPS
+    participant Prom as Prometheus
+
+    Note over Client,Prov: Flow 1 - External model inference (Praxis tenant)
+    Client->>GW: HTTPS 443, TLS at Gateway<br/>MaaS API key / Bearer
+    GW->>Pre: gRPC ext_proc (TLS, SAN verified)<br/>strip X-Gateway-Model-Name, extract model
+    Pre-->>GW: X-Gateway-Model-Name set
+    GW->>Authz: MaaS AuthPolicy check (gRPC, TLS/mTLS)
+    Authz-->>GW: Allow / Deny
+    GW->>Post: gRPC ext_proc (TLS)<br/>intelligent_route, credential_inject
+    opt AIGuardrail attached
+        Post->>Nemo: POST /v1/checks HTTPS<br/>Projected SA token
+        Nemo-->>Post: check result
+    end
+    Post-->>GW: Route + injected provider credential<br/>caller creds and x-maas-* stripped
+    GW->>Prov: HTTPS 443, TLS SIMPLE, SNI = provider host<br/>API key / SigV4 / OAuth2
+    Prov-->>GW: Completion response
+    GW-->>Client: Response
+
+    Note over AGC,K8s: Flow 2 - ExternalModel reconciliation
+    Client->>K8s: Create ExternalProvider / ExternalModel<br/>User token, TLS 1.2+
+    AGC->>K8s: Watch MaasTenantConfig, AITenant, ExternalModel,<br/>ExternalProvider, ReferenceGrant, Secrets (SA token)
+    K8s-->>AGC: Events
+    AGC->>K8s: SSA overlay ConfigMap, HTTPRoutes, Service,<br/>ServiceEntry, DestinationRule, EnvoyFilter, credential copies
+    AGC->>K8s: Read ExtProc pod logs + EndpointSlices<br/>(serving-revision evidence)
+    AGC->>K8s: Update status Ready/Pending/Failed, status.gateways
+
+    Note over Client,K8s: Flow 3 - Consumer portal OIDC login
+    Client->>GW: GET /maas-portal (session cookie or none)
+    GW->>Authz: AuthPolicy maas-consumer-portal-session
+    Authz->>Proxy: OPA rego calls /oauth2/auth (TLS, forwarded cookie)
+    Proxy-->>Authz: 401 (no session)
+    GW-->>Client: 302 to /oauth2/start
+    Client->>GW: /oauth2/start (anonymous)
+    GW->>Proxy: HTTPS 4180 (DestinationRule SIMPLE)
+    Proxy->>IdP: OIDC login / token exchange<br/>client ID/secret, TLS 1.2+
+    IdP-->>Proxy: Tokens
+    Proxy-->>Client: Session cookie (secure, httponly)
+    Client->>GW: GET /maas-portal (cookie)
+    GW->>Portal: HTTPS 8443 TLS SIMPLE<br/>injected authorization, x-maas-identity, x-forwarded-id-token
+    Portal-->>Client: Portal UI
+
+    Note over AGC,Post: Flow 4 - Metrics scraping
+    Prom->>AGC: GET /metrics 8443/TCP HTTPS<br/>Bearer (TokenReview + SAR)
+    Prom->>Post: GET /metrics 9090/TCP HTTP<br/>Bearer (Praxis metrics_auth)

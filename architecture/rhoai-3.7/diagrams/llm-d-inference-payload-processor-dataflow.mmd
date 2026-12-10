@@ -1,0 +1,33 @@
+sequenceDiagram
+    participant Client as Inference Client
+    participant GW as Inference Gateway (Envoy)<br/>443/TCP HTTPS (Gateway-defined)
+    participant IPP as payload-processor<br/>9004/TCP gRPC TLS (self-signed)
+    participant EPP as llm-d-router EPP
+    participant MS as Model server pod<br/>8000/TCP HTTP (typical)
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Prom as Prometheus
+    participant OTLP as OTLP collector<br/>4317/TCP gRPC
+
+    Note over Client,MS: Flow 1 - Payload-aware routing (Istio provider)
+    Client->>GW: POST /v1/chat/completions<br/>HTTPS, TLS at Gateway, Gateway-defined auth
+    GW->>IPP: ext_proc Process stream (FULL_DUPLEX_STREAMED)<br/>request headers + body<br/>TLS, verification skipped, no client auth
+    IPP->>IPP: Plugin pipeline: pre-processors → profile picker →<br/>body-field-to-header, base-model-to-header, model-selector
+    IPP-->>GW: Header/body mutations<br/>X-Gateway-Model-Name, X-Gateway-Base-Model-Name
+    GW->>EPP: Pool selected by headers (HTTPRoute → InferencePool)
+    EPP-->>GW: Chosen endpoint
+    GW->>MS: Inference request<br/>HTTP, Gateway/mesh-defined encryption
+    MS-->>GW: Response
+    GW->>IPP: Response headers + body (same stream, 9004/TCP TLS)
+    IPP-->>GW: Response mutations (model-name-to-header,<br/>session-affinity header, TTFT metrics)
+    GW-->>Client: Inference response
+
+    Note over IPP,K8s: Flow 2 - Adapter mapping discovery
+    IPP->>K8s: Watch ConfigMaps (ipp-managed=true)<br/>HTTPS TLS 1.2+, ServiceAccount token
+    K8s-->>IPP: ConfigMap events → in-memory AdaptersStore
+
+    Note over IPP,OTLP: Flow 3 - Observability
+    Prom->>IPP: GET /metrics on 9090/TCP<br/>plain HTTP, Bearer token
+    IPP->>K8s: TokenReview + SubjectAccessReview
+    K8s-->>IPP: Decision (RBAC grants likely missing)
+    IPP-->>Prom: ipp_* metrics
+    IPP->>OTLP: Trace export (optional)<br/>gRPC plaintext, no auth

@@ -1,0 +1,48 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client<br/>Gateway/Envoy or in-cluster
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS TLS 1.2+
+    participant API as Kubernetes API server<br/>6443/TCP HTTPS
+    participant OIDC as OIDC Issuer<br/>443/TCP HTTPS
+    participant App as Upstream app<br/>127.0.0.1:8080/TCP HTTP
+    participant Log as stdout<br/>OCSF audit
+
+    Note over Client,Log: Flow 1 - Bearer token: TokenReview + SubjectAccessReview
+    Client->>KRP: Request, Authorization: Bearer token<br/>TLS 1.2+ operator-projected profile
+    Note right of KRP: Strip x-remote-* headers<br/>allow-paths / ignore-paths check
+    KRP->>API: POST TokenReview<br/>SA token, cached 2m
+    API-->>KRP: user + groups
+    alt static authorizer allows
+        Note right of KRP: no API call
+    else
+        KRP->>API: POST SubjectAccessReview<br/>SA token, cache 5m allow / 30s deny
+        API-->>KRP: allowed / denied
+    end
+    alt allowed
+        KRP->>App: Forward request, plaintext on localhost<br/>optional x-remote-user / x-remote-groups
+        App-->>KRP: Response
+        KRP-->>Client: Response
+    else denied
+        KRP-->>Client: 403 Forbidden, or 401 if unauthenticated
+    end
+    KRP--)Log: OCSF 6003 API Activity event, if --audit-log-profile=metadata
+
+    Note over Client,Log: Flow 2 - OIDC JWT mode, --oidc-issuer set
+    KRP->>OIDC: Discovery + JWKS, startup and refresh<br/>TLS, system trust or --oidc-ca-file
+    OIDC-->>KRP: Signing keys
+    Client->>KRP: Request, Bearer OIDC JWT<br/>RS256 default, aud = --oidc-clientID
+    Note right of KRP: Verify JWT locally
+    KRP->>API: POST SubjectAccessReview for mapped user/groups
+    API-->>KRP: allowed / denied
+    KRP->>App: Forward, HTTP localhost
+    App-->>KRP: Response
+    KRP-->>Client: Response
+
+    Note over Client,Log: Flow 3 - mTLS client certificate, --client-ca-file set
+    Client->>KRP: Request with x509 client cert, mutual TLS<br/>CN = user, O = groups
+    Note right of KRP: Verify cert against --client-ca-file
+    KRP->>API: POST SubjectAccessReview
+    API-->>KRP: allowed / denied
+    KRP->>App: Forward, HTTP localhost
+    App-->>KRP: Response
+    KRP-->>Client: Response

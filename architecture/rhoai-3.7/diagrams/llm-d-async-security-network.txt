@@ -1,0 +1,156 @@
+llm-d-async (Async Processor) - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d-async.md (upstream main @ 9483042, chart 0.7.0)
+
+NOTE: The processor has NO inbound data-plane traffic. There is no Kubernetes
+Service, no Ingress/Route, no request-submission API. Requests enter only
+through the broker. All data-plane connections are OUTBOUND from the pod.
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  PRODUCERS (trusted to authenticate users and assert tenant identity)   │
+│                                                                          │
+│  [llm-d batch gateway / coordinator]  (embeds producer / producer-sql)   │
+│         │                                                                │
+│         │ Port: 6379/TCP (Redis) or 5432/TCP (Postgres)                  │
+│         │ Protocol: RESP / Postgres wire                                 │
+│         │ Encryption: TLS if rediss:// / per sslmode, else plaintext     │
+│         │ Auth: Redis ACL/password or DB credentials                     │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  BROKERS (one of; single shared credential for all queues/tenants)      │
+│                                                                          │
+│  [Redis / Valkey]  standalone | cluster | sentinel                       │
+│  - 6379/TCP RESP; TLS only if URL scheme is rediss://                    │
+│  - Request sorted sets, payload keys, result lists, claims, quota:*      │
+│  [PostgreSQL]  (sql transport, experimental)                             │
+│  - 5432/TCP; TLS per sslmode in SQL_URL                                  │
+│  - async_requests, async_partitions, async_dispatchers, async_results,   │
+│    async_quota_*  (no tenant column / no row-level security)             │
+│  [GCP Pub/Sub + Cloud Monitoring]                                        │
+│  - 443/TCP gRPC/HTTPS, TLS; GCP ADC / Workload Identity                  │
+│         ▲                                                                │
+│         │ Port: 6379/TCP | 5432/TCP | 443/TCP                            │
+│         │ Protocol: RESP | Postgres | gRPC/HTTPS                         │
+│         │ Encryption: rediss:// TLS | sslmode | TLS                      │
+│         │ Auth: REDIS_URL / SQL_URL (from Secret env) | GCP ADC          │
+│         │ (consume, lease-claim, publish results, quota counters)        │
+├─────────┼────────────────────────────────────────────────────────────────┤
+│  CLUSTER - release namespace (no NetworkPolicy; default-allow)          │
+│         │                                                                │
+│  [llm-d-async pod]  Deployment, replicas: 1                              │
+│  - Image: ghcr.io/llm-d/llm-d-async:0.7.0 (imagePullPolicy: Always)      │
+│  - ServiceAccount: {{ fullname }} (token automounted, no RBAC granted)   │
+│  - runAsNonRoot UID 65532, readOnlyRootFilesystem, drop ALL caps,        │
+│    seccomp RuntimeDefault; 100m/256Mi req, 500m/512Mi limit              │
+│  - terminationGracePeriodSeconds: 130 (drain-timeout 2m)                 │
+│                                                                          │
+│  Inbound (pod IP only, no Service):                                      │
+│   ┌─ 8081/TCP health  HTTP  no TLS  no auth                              │
+│   │    /healthz (always 200), /readyz (may echo backend error text)      │
+│   │    ◄── kubelet probes                                                │
+│   └─ 9090/TCP metrics HTTP  no TLS (no SecureServing)                    │
+│        /metrics  auth: TokenReview+SAR if --metrics-endpoint-auth=true   │
+│        (binary default) — chart default sets it FALSE → unauthenticated  │
+│        ◄── Prometheus via PodMonitor                                     │
+│         │                                                                │
+│         │ Outbound to Kubernetes API                                     │
+│         │ Port: 443/6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+      │
+│         │ Auth: ServiceAccount token                                     │
+│         │ Purpose: ctrl.GetConfigOrDie() at startup (exits without        │
+│         │ credentials); TokenReview/SAR when metrics auth enabled        │
+│         │                                                                │
+│         │ Port: configured (e.g. 80/TCP in examples)                     │
+│         │ Protocol: HTTP or HTTPS                                        │
+│         │ Encryption: NONE by default; TLS >=1.2 only if --tls-ca-cert / │
+│         │   --tls-cert/--tls-key set (mTLS optional);                    │
+│         │   --tls-insecure-skip-verify available (dev)                   │
+│         │ Auth: none from processor; optional mTLS client cert;          │
+│         │   producer-supplied headers forwarded verbatim                 │
+│         │ Headers stamped: x-gateway-inference-objective,                │
+│         │   x-llm-d-inference-fairness-id (overrides caller value)       │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  INFERENCE PLANE (llm-d)                                                 │
+│                                                                          │
+│  [Inference Gateway / llm-d router (Envoy + EPP)]                        │
+│  - POST {igw_base_url}{request_path_url}                                 │
+│    (/v1/completions, /v1/chat/completions, /v1/audio/transcriptions,     │
+│     /v1/images/edits)                                                    │
+│  - Returns x-llm-d-request-dropped-reason / Retry-After on shed          │
+│         │                                                                │
+│         │ Port: 8000/TCP  Protocol: HTTP                                 │
+│         │ Encryption / Auth: per gateway config                          │
+│         ▼                                                                │
+│  [vLLM pod in InferencePool]                                             │
+├──────────────────────────────────────────────────────────────────────────┤
+│  METRICS SOURCES FOR DISPATCH GATES (fail closed on NaN / missing)       │
+│                                                                          │
+│  [Prometheus / Thanos Querier]  --prometheus-url                         │
+│  - 9090 or 9091/TCP, HTTP/HTTPS, optional custom CA (service-ca.crt)     │
+│  - Auth: optional bearer token file (projected SA token, re-read per     │
+│    request); OpenShift requires cluster-monitoring-view (out-of-band)    │
+│  [Google Managed Prometheus]  monitoring.googleapis.com                  │
+│  - 443/TCP HTTPS enforced; GCP ADC OAuth2 token or bearer token          │
+│  [Endpoint-scrape target]  e.g. EPP /metrics                             │
+│  - Configured port, HTTP/HTTPS, no auth                                  │
+├──────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                       │
+│                                                                          │
+│  [S3-compatible storage]  (s3_multipart transform; bucket allowlist)     │
+│  - Configured port (e.g. 8333/TCP SeaweedFS, 443/TCP AWS)                │
+│  - HTTP/HTTPS per endpoint scheme; AWS SigV4 (env keys, IRSA, EC2 meta)  │
+│  [Google Cloud Storage]  storage.googleapis.com (host allowlist)         │
+│  - 443/TCP HTTPS TLS; V4 signed URL pre-signed by producer               │
+│    (signature shape-checked only, not verified)                          │
+│  [OTLP Collector]  OTEL_EXPORTER_OTLP_ENDPOINT                           │
+│  - 4317/TCP gRPC; PLAINTEXT by chart default (insecure: true); no auth   │
+└──────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRoles / Roles: NONE defined by the chart.
+- RoleBindings / ClusterRoleBindings: NONE created.
+- ServiceAccount: {{ fullname }} (charts/llm-d-async/templates/ap-serviceaccounts.yaml),
+  default token automount.
+- Gaps:
+  - With --metrics-endpoint-auth=true the SA needs `create` on
+    authentication.k8s.io/tokenreviews and authorization.k8s.io/subjectaccessreviews;
+    the chart does not grant these.
+  - Thanos Querier gate queries require binding ClusterRole
+    `cluster-monitoring-view` to the SA out-of-band.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy or NetworkPolicy shipped.
+- Gateway-side flow control (EPP) arbitrates tenants using
+  x-llm-d-inference-fairness-id and x-gateway-inference-objective.
+
+Secrets:
+- {{ fullname }} connection Secret (Opaque, key `url`) - Redis/Valkey or Postgres
+  URL (may embed credentials) → REDIS_URL / SQL_URL env; chart- or user-provided;
+  no rotation. Startup flag logging redacts redis.url and transport-config.
+- ap.tls.secretName (Opaque / kubernetes.io/tls) - CA + client cert/key for TLS/mTLS
+  to inference gateway, mounted at /etc/tls; user / cert-manager; read at startup only.
+- User secret via ap.env (e.g. s3-credentials, Opaque) - AWS_ACCESS_KEY_ID /
+  AWS_SECRET_ACCESS_KEY for s3_multipart; no rotation.
+- Projected SA token + service-ca.crt - bearer token + CA for Thanos Querier;
+  rotation honoured (token re-read per request).
+- ap.imagePullSecrets (kubernetes.io/dockerconfigjson) - registry pull.
+
+Authentication & Authorization:
+- /healthz, /readyz (:8081): none by design; kubelet only.
+- /metrics (:9090): TokenReview + SAR (controller-runtime filter) when enabled;
+  disabled by chart default; plain HTTP either way (bearer tokens cross unencrypted).
+- Outbound → gateway: optional mTLS client cert; no per-request user identity.
+- Outbound → brokers: credentials in URL or GCP ADC; one identity for all tenants.
+- Outbound → Prometheus: bearer token file + CA, or GCP ADC (GMP fails closed at
+  startup on misconfiguration).
+
+Multi-Tenancy Notes:
+- Tenant = message metadata attribute (default `userid`), self-asserted by the
+  producer. Isolation is application-level quota/priority (redis-quota, sql-quota,
+  tier-priority) only. Any holder of the broker credential can read/write any queue.
+
+Crypto / FIPS Notes:
+- Upstream build: CGO_ENABLED=0 static binary on gcr.io/distroless/static:nonroot;
+  pure-Go crypto/tls, not FIPS-validated; would fail Konflux check-payload.
+  RHOAI build must supply UBI base + CGO_ENABLED=1 + strictfipsruntime.
+- Inference client TLS: MinVersion TLS 1.2, default ciphers, only when --tls-* set.
+- crypto/rand for lease-claim tokens; no MD5/SHA1/RC4 found.

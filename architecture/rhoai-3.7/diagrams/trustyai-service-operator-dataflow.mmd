@@ -1,0 +1,52 @@
+sequenceDiagram
+    participant User as User / Dashboard
+    participant Router as OpenShift Router<br/>443/TCP HTTPS
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS
+    participant TAS as trustyai-service<br/>8080-8081/TCP HTTP loopback
+    participant ITP as internal-tls-proxy<br/>4443/TCP HTTPS
+    participant KServe as KServe Raw / ModelMesh
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Op as trustyai-service-operator
+    participant LMPod as LMEvalJob Pod<br/>lm-eval + driver
+    participant Model as Model Endpoint<br/>443/TCP HTTPS
+    participant EH as EvalHub<br/>kube-rbac-proxy 8443 to app 8444
+    participant MLflow as MLflow<br/>443/TCP HTTPS
+    participant EHJob as EvalHub Job Pod<br/>tenant namespace
+    participant NKRP as NeMo kube-rbac-proxy<br/>8443/TCP TLS 1.2
+    participant Nemo as NeMo Guardrails<br/>8000/TCP HTTP loopback
+
+    Note over User,KRP: Flow 1: TrustyAIService external API access
+    User->>Router: HTTPS 443<br/>Bearer Token
+    Router->>KRP: HTTPS 8443 re-encrypt (service-ca)<br/>SAR get services/{name}
+    KRP->>TAS: HTTP 8081 loopback
+    TAS-->>User: Response
+
+    Note over KServe,Op: Flow 2: KServe inference payload logging
+    Op->>K8s: Patch InferenceService logger<br/>HTTPS 6443, SA token
+    KServe->>ITP: POST /consumer/kserve/v2<br/>HTTPS 443 to 4443, service-ca TLS<br/>No auth (ignore-paths)
+    Note right of KServe: Serverless logger uses HTTP 80 to 8080<br/>no TLS, NetworkPolicy-restricted
+    ITP->>TAS: HTTP 8080 loopback
+    Note right of TAS: Persist to PVC or DB<br/>JDBC TLS verify-ca if CA provided
+
+    Note over K8s,Model: Flow 3: LMEvalJob execution
+    User->>K8s: Create LMEvalJob<br/>HTTPS 6443, any authenticated user
+    K8s-->>Op: Watch event
+    Op->>K8s: Create Pod, CA ConfigMap, NetworkPolicy<br/>SA token
+    LMPod->>Model: Evaluation requests<br/>HTTPS 443, merged CA bundle, optional token
+    Op->>K8s: pods/exec driver status on 127.0.0.1<br/>SA token
+    K8s-->>Op: Job progress
+
+    Note over EH,EHJob: Flow 4: EvalHub multi-tenant evaluation
+    User->>Router: HTTPS 443<br/>Bearer Token
+    Router->>EH: HTTPS 8443 re-encrypt<br/>kube-rbac-proxy SAR rules
+    EH->>K8s: Create Jobs in tenant namespace<br/>HTTPS 6443, job SA token
+    EHJob->>EH: Job pod reports to EvalHub<br/>HTTPS 8443, service-ca, SA token
+    EH->>MLflow: Track experiments<br/>HTTPS 443, projected SA token 3600s
+    Op->>EH: Report job failure<br/>HTTPS 8443, TLS 1.2+, SA bearer
+
+    Note over NKRP,Nemo: Flow 5: NeMo Guardrails request (auth enabled)
+    User->>Router: HTTPS 443<br/>Bearer Token
+    Router->>NKRP: HTTPS 8443 re-encrypt<br/>TLS 1.2 hardcoded ciphers, SAR get services
+    NKRP->>Nemo: HTTP 8000 loopback
+    Nemo->>Model: LLM calls<br/>HTTPS 443, aggregated CA bundle
+    Nemo-->>User: Guarded response

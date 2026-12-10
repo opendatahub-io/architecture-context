@@ -1,0 +1,162 @@
+rhoai-mcp - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/rhoai-mcp.md (commit bf40bd9)
+
+Two deployment postures ship from the same image:
+  (A) RHOAI / ODH / openshift overlays  - SA-as-actor, NO in-app auth, cluster-wide ClusterRole
+  (B) openshift-oidc(-mcpserver) overlays - per-user Bearer auth, minimal ClusterRole
+The RHOAI overlay (redhat-ods-applications) uses posture (A) with READ_ONLY_MODE=true.
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                    │
+│                                                                          │
+│  [MCP Client: Claude Code / Claude Desktop / GitHub Copilot]             │
+│         │                                                                │
+│         │ Port: 443/TCP                                                  │
+│         │ Protocol: HTTPS (MCP Streamable HTTP: JSON-RPC + SSE)          │
+│         │ Encryption: TLS (router default certificate)                   │
+│         │ Auth: (A) NONE   (B) Bearer token (OCP OAuth or OIDC JWT)      │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                              │
+│                                                                          │
+│  [Route: rhoai-mcp]  host rhoai-mcp-<ns>.apps...                         │
+│  - Port: 443/TCP (external) → 8000/TCP (pod, targetPort http)            │
+│  - TLS Termination: edge, insecureEdgeTerminationPolicy: Redirect        │
+│  - Timeout: 300s (OIDC overlay, long-lived streams)                      │
+│         │                                                                │
+│         │ Port: 8000/TCP                                                 │
+│         │ Protocol: HTTP                                                 │
+│         │ Encryption: NONE (plaintext router → pod)                      │
+│         │ Auth: Bearer token forwarded (B) / none (A)                    │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (no service mesh; no NetworkPolicy restricting ingress)│
+│                                                                          │
+│  [Service: rhoai-mcp]  ClusterIP 8000/TCP HTTP                           │
+│  - sessionAffinity: ClientIP 3h (OIDC overlay)                           │
+│  - MCPServer-managed variant: ClusterIP 8000/TCP (MCP Lifecycle Operator)│
+│         │                                                                │
+│         ▼                                                                │
+│  [rhoai-mcp pod]  1 replica, no PDB/HPA                                  │
+│  - Namespace: redhat-ods-applications (RHOAI) | opendatahub (ODH)        │
+│               | rhoai-mcp (standalone / OIDC)                            │
+│  - ServiceAccount: rhoai-mcp                                             │
+│  - Image: quay.io/opendatahub/odh-rhoai-mcp:odh-stable (params.env)      │
+│  - Resources: 100m/256Mi requests, 500m/1Gi limits                       │
+│  - Endpoints:                                                            │
+│      /mcp (POST,GET,DELETE)  auth: (A) none  (B) Bearer, fail-closed 401 │
+│      /sse, /messages/        legacy SSE transport, same auth as /mcp     │
+│      /health (GET)           no auth                                     │
+│      /.well-known/oauth-protected-resource  no auth (OIDC only)          │
+│  - AuthN (B): OIDCAuthMiddleware → TokenReview (opaque OCP tokens)       │
+│               or JWKS JWT (RS256/ES256, exp/iss/aud required)            │
+│  - AuthZ (B): RBACMiddleware SAR per tool (unmapped tools allowed)       │
+│  - Guards: read_only_mode, enable_dangerous_operations=false,            │
+│            managed-by=rhoai-mcp delete guard, HMAC workflow tokens       │
+│                                                                          │
+│  [MCP Gateway] ──HTTP/8000, plaintext, MCP client──▶ [Service rhoai-mcp] │
+│  - Requires RHOAI_MCP_STATELESS_HTTP=true (not set by any overlay)       │
+│                                                                          │
+│  Egress from rhoai-mcp pod:                                              │
+│         │                                                                │
+│         ├─▶ [Kubernetes / OpenShift API server]                          │
+│         │     Port: 443/TCP (6443 external)  Protocol: HTTPS             │
+│         │     Encryption: TLS, verified with SA CA bundle                │
+│         │     Auth: (A) SA token  (B) caller's token (user-token) or     │
+│         │           SA + Impersonate-User/Group (impersonation)          │
+│         │     Purpose: resource CRUD, TokenReview, SAR, users/get        │
+│         │                                                                │
+│         ├─▶ [Model Catalog  model-catalog.rhoai-model-registries.svc]    │
+│         │     Port: 8443/TCP  Protocol: HTTPS                            │
+│         │     Encryption: TLS; Planner verifies with service-serving CA; │
+│         │                 rhoai-mcp catalog client SKIPS verify for .svc │
+│         │     Auth: SA bearer token                                      │
+│         │                                                                │
+│         ├─▶ [Model Registry  default model-registry.odh-model-registries │
+│         │                    .svc:8080, normally auto-discovered]        │
+│         │     Port: 8080/TCP (HTTP) or 8443/TCP (HTTPS)                  │
+│         │     Encryption: NONE (8080) or TLS with verification DISABLED  │
+│         │                 for in-cluster .svc URLs                       │
+│         │     Auth: none (default) / SA token / explicit token           │
+│         │                                                                │
+│         ├─▶ [KServe InferenceService URL /v2/models/{name}/infer]        │
+│         │     Port: 80/443 TCP  Protocol: HTTP/HTTPS (per URL)           │
+│         │     Encryption: per URL (httpx default verification)           │
+│         │     Auth: none   Purpose: AutoML predict tool                  │
+│         │                                                                │
+│         └─▶ [Remote llm-d Planner backend.planner.svc.cluster.local]     │
+│               Port: 8000/TCP  Protocol: HTTP  Encryption: NONE           │
+│               Auth: none   (only when RHOAI_MCP_PLANNER_MODE=remote)     │
+│                                                                          │
+├──────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                       │
+│                                                                          │
+│  [OIDC issuer + JWKS URI]  (JWT token mode only)                         │
+│  - Port: 443/TCP  Protocol: HTTPS (https issuer enforced)                │
+│  - Encryption: TLS (system trust via truststore)                         │
+│  - Auth: none  Purpose: discovery document and signing keys              │
+└──────────────────────────────────────────────────────────────────────────┘
+
+Key Risks:
+- RHOAI overlay exposes /mcp via an external edge Route with NO authentication;
+  every caller acts as the rhoai-mcp SA (read-only tools, but cluster-wide reads
+  of namespaces, pods/logs, Secret metadata).
+- Router → pod traffic is plaintext HTTP on 8000/TCP.
+- Model Registry/Catalog clients disable TLS verification for in-cluster .svc URLs.
+- No NetworkPolicy restricts ingress to rhoai-mcp. The optional Model Catalog
+  NetworkPolicy hardcodes source namespace rhoai-mcp, so it does not match the
+  redhat-ods-applications / opendatahub deployments.
+- Single replica; in-memory MCP sessions; no rate limiting.
+
+RBAC Summary:
+- ClusterRole: rhoai-mcp (base; used by rhoai / odh / openshift overlays)
+  - core: pods, pods/log, services, events, nodes          get, list, watch
+  - core: pods                                             create
+  - core: persistentvolumes                                create
+  - core: namespaces                                       get, list, watch, create, patch, delete
+  - core: secrets, persistentvolumeclaims                  get, list, watch, create, delete
+  - kubeflow.org: notebooks                                get, list, watch, create, patch, delete
+  - trainer.kubeflow.org: trainjobs                        get, list, watch, create, update, patch, delete
+  - trainer.kubeflow.org: trainingruntimes                 get, list, watch
+  - trainer.kubeflow.org: clustertrainingruntimes          get, list, watch, create, delete
+  - datasciencepipelinesapplications.opendatahub.io: datasciencepipelinesapplications
+                                                           get, list, watch, create, delete
+  - serving.kserve.io: inferenceservices                   get, list, watch, create, delete
+  - serving.kserve.io: servingruntimes                     get, list, watch, create
+  - storage.k8s.io: storageclasses                         list
+  OpenShift additions (openshift / rhoai / odh):
+  - datasciencecluster.opendatahub.io: datascienceclusters get, list, watch
+  - components.platform.opendatahub.io: modelregistries    get, list, watch
+  - template.openshift.io: templates                       get, list, watch
+  - route.openshift.io: routes                             get, list, watch
+  - project.openshift.io: projects                         get, list, watch, patch
+  - image.openshift.io: imagestreams                       list
+- ClusterRole: rhoai-mcp (openshift-oidc overlay; replaces all of the above)
+  - authentication.k8s.io: tokenreviews                    create
+  - authorization.k8s.io: subjectaccessreviews             create
+  - user.openshift.io: users                               get
+- ClusterRoleBinding: rhoai-mcp → SA rhoai-mcp
+  (subject ns = rhoai-mcp / redhat-ods-applications / opendatahub)
+- CI only: rhoai-mcp-smoke-reader (ISVC/ServingRuntime get,list),
+           rhoai-mcp-smoke-deployer (ISVC/ServingRuntime create,delete,get,list)
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy. TLS only at the Route edge.
+
+Secrets:
+- rhoai-mcp ServiceAccount token (projected) - K8s API auth, Model Registry/Catalog
+  bearer token; auto-rotated by Kubernetes
+- RHOAI_MCP_WORKFLOW_HMAC_SECRET (env, SecretStr) - HMAC-SHA256 workflow tokens;
+  random per process unless set; not shared across replicas/restarts
+- RHOAI_MCP_API_TOKEN / RHOAI_MCP_MODEL_REGISTRY_TOKEN / MODEL_CATALOG_TOKEN (env) -
+  explicit tokens for out-of-cluster/token modes; not rotated
+- User data-connection Secrets (Opaque; AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ...) -
+  created in user namespaces by create_data_connection; values masked in responses
+- Caller bearer tokens - in memory only (UserContext.token), forwarded to K8s API
+  in user-token strategy
+
+FIPS / Crypto:
+- No server-side TLS. Client TLS uses library defaults (no min version / cipher config).
+- Crypto: Python ssl (OpenSSL), hashlib/hmac, pyjwt + cryptography (OpenSSL backend).
+- JWT algorithms limited to RS256/ES256. FIPS posture depends on base image OpenSSL
+  (non-AIPCC odh-midstream-python-base-3-12).

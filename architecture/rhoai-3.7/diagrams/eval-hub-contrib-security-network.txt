@@ -1,0 +1,123 @@
+eval-hub-contrib (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/eval-hub-contrib.md
+Shipped images: odh-eval-hub-inspectai-rhel9, odh-eval-hub-lighteval-rhel9, odh-eval-hub-promptfoo-rhel9
+Nature: batch Job containers. No listening ports, Services, Ingress, CRDs or RBAC in the shipped images.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE                                                      │
+│                                                                             │
+│  [eval-hub service]  (installed by TrustyAI operator; not in this repo)     │
+│         │                                                                   │
+│         │ Port: 6443/TCP                                                    │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS                                                   │
+│         │ Auth: eval-hub ServiceAccount                                     │
+│         ▼                                                                   │
+│  [Kubernetes API]  creates Job with adapter image,                          │
+│                    mounts JobSpec ConfigMap at /meta/job.json,              │
+│                    mounts model Secret at /var/run/secrets/model            │
+│         │                                                                   │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (trust boundary = namespace; one ephemeral pod per Job)   │
+│                                                                             │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │ Evaluation Job pod                                                    │  │
+│  │ - ServiceAccount: evalhub-evalhub-opendatahub-job (shared by all jobs)│  │
+│  │ - Listening ports: none  (io.openshift.expose-services="")            │  │
+│  │ - NetworkPolicy: none shipped (no egress restriction)                 │  │
+│  │ - Resources (inspect): 500m/4Gi request, 2000m/16Gi limit             │  │
+│  │                                                                       │  │
+│  │  [Adapter main.py]  ENTRYPOINT python main.py, EVALHUB_MODE=k8s       │  │
+│  │     │  reads /meta/job.json and /var/run/secrets/model                │  │
+│  │     │                                                                 │  │
+│  │     │ process spawn; credentials passed via:                          │  │
+│  │     │   inspect   -> environment variables                            │  │
+│  │     │   lighteval -> argv "api_key=<key>" (visible in /proc cmdline)  │  │
+│  │     │   promptfoo -> plaintext apiKey in promptfooconfig.yaml (tmp)   │  │
+│  │     ▼                                                                 │  │
+│  │  [Framework CLI subprocess]  inspect eval | lighteval | promptfoo     │  │
+│  │     │                                                                 │  │
+│  │     │ Port: localhost (sample 8080 model proxy, 8081 callbacks)       │  │
+│  │     │ Protocol: HTTP (OpenAI-compatible /v1)                          │  │
+│  │     │ Encryption: None (pod-local loopback)                           │  │
+│  │     │ Auth: Bearer ref token / API key / "dummy" (sidecar injects SA) │  │
+│  │     ▼                                                                 │  │
+│  │  [EvalHub sidecar]  resolves ref tokens to real keys, injects SA      │  │
+│  │                     token on empty Bearer, relays status/results      │  │
+│  └───────────────────────────────────────────────────────────────────────┘  │
+│         │                                   │                               │
+│         │ Status/results relay              │ Model inference               │
+│         │ to eval-hub (SDK-managed)         │ Port: per JobSpec             │
+│         ▼                                   │ Protocol: HTTP/HTTPS per URL  │
+│  [eval-hub service]                         │ Encryption: per URL           │
+│                                             │ Auth: Bearer key / SA token   │
+│                                             ▼                               │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  IN-CLUSTER PLATFORM SERVICES                                               │
+│                                                                             │
+│  [Model serving - vLLM / KServe]  sample http://vllm:8080/v1                │
+│    - Target model plus judge / auditor / grader / generation_provider roles │
+│    - Role endpoints from Secret keys <role>_url / <role>_api-key            │
+│                                                                             │
+│  [MLflow tracking server]                                                   │
+│    - Port: per settings   Protocol: HTTP/HTTPS   Auth: SDK / sidecar        │
+│    - Purpose: metrics and artifacts (callbacks.mlflow.save)                 │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet egress; breaks in disconnected clusters)       │
+│                                                                             │
+│  [huggingface.co]        443/TCP HTTPS TLS (certifi bundle), opt. HF token  │
+│                          benchmark datasets (inspect, lighteval); skipped   │
+│                          when EvalHub stages offline test data              │
+│  [github.com / raw]      443/TCP HTTPS TLS, no auth (BFCL, CyberSecEval)    │
+│  [NLTK data servers]     443/TCP HTTPS TLS, no auth; makemesay first use    │
+│                          (RHOAI image ships NO NLTK data)                   │
+│  [OCI registry]          443/TCP HTTPS TLS, registry creds via SDK (ORAS);  │
+│                          plain HTTP only if REGISTRY_INSECURE / oci_insecure│
+│                          promptfoo exports only eval.json                   │
+│  [External model APIs]   OpenAI / Anthropic / Ollama, HTTPS, Bearer key     │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Upstream-only example (not shipped in RHOAI 3.7):
+  [toolbench-server]  ClusterIP 8080/TCP, HTTP, no encryption, no auth
+    - Endpoints: GET /health, GET /tools, POST /virtual
+    - NetworkPolicy allow-toolbench-server: ingress from any pod in namespace on 8080
+
+RBAC Summary:
+- Shipped images: none. Adapters make no Kubernetes API calls.
+- Upstream-only example adapters/swebench/rbac.yaml:
+  - Role swebench-eval (namespaced)
+    - batch / jobs: create, delete, get, list
+    - "" / pods, pods/log: get, list
+  - RoleBinding swebench-eval -> SA evalhub-evalhub-opendatahub-job
+  - ClusterRoleBinding swebench-eval-anyuid-NAMESPACE
+    -> ClusterRole system:openshift:scc:anyuid -> SA evalhub-evalhub-opendatahub-job
+  - RISK: the SA is shared by every EvalHub job in the namespace, so applying
+    this file grants all jobs Job-create rights and the anyuid SCC.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy or sidecar injection defined.
+- Pod-local hops (adapter <-> EvalHub sidecar) are plaintext HTTP over loopback.
+
+Secrets:
+- Model auth Secret (model.auth.secret_ref), Opaque, mounted at /var/run/secrets/model
+  - Keys: api-key, hf-token, <role>_url, <role>_api-key
+    (judge, auditor, generation_provider, grader)
+  - Provisioned by user, mounted by eval-hub; no auto-rotation
+  - Adapters strip inherited *_API_KEY / *_BASE_URL env vars so frameworks
+    cannot pick up implicit credentials
+  - In sidecar flow the value is usually a ref token, not the real key
+
+TLS / Crypto:
+- No TLS servers. Clients use library defaults. The certifi CA bundle (2026.10.23)
+  is used instead of the system trust store, so custom cluster CAs need
+  REQUESTS_CA_BUNDLE / SSL_CERT_FILE.
+- promptfoo image sets crypto policy DEFAULT:PQ (post-quantum hybrid KEX).
+- FIPS: inherited from RHEL 9.8 / UBI 9.8 OpenSSL only; no explicit opt-in.
+  promptfoo strips statically linked binaries to pass check-payload.
+
+Supply chain notes:
+- inspect / lighteval: hermetic builds on AIPCC cpu-torch2.13-el9.8, hash/version
+  pinned locks against the RHAI curated PyPI index; x86_64 only.
+- promptfoo: non-AIPCC ubi-minimal-pqc base; unlocked microdnf, npm and PyPI
+  installs; Tekton prefetch paths do not exist on the branch (release risk).

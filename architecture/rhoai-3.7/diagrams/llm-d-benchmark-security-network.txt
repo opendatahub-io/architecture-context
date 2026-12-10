@@ -1,0 +1,150 @@
+llm-d-benchmark - Security Network Diagram (SAR)
+Source: architecture/rhoai-3.7/llm-d-benchmark.md (commit 5bdcf71, upstream main)
+Deployment type: client-side CLI + ephemeral Kubernetes workloads (no operator, no CRDs, no always-on API)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLIENT ZONE (workstation / CI runner) - user's own cluster identity         │
+│                                                                              │
+│  [llmdbenchmark CLI] + kubectl/oc, helm, helmfile                            │
+│  - Identity: kubeconfig (cert / token / exec plugin) or `oc login --token`  │
+│  - Privilege: cluster-admin for infra standup, namespace-admin for runs     │
+│  - State: local workspace (rendered YAML incl. HF token, logs, results)     │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (verify per kubeconfig)                            │
+│         │   !! `oc login` token path uses --insecure-skip-tls-verify=true    │
+│         │      (cluster.py:565, create_service_account.sh:334)               │
+│         │ Auth: kubeconfig / Bearer token                                    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [kube-apiserver] 6443/TCP - RBAC enforcement point                          │
+│  - Receives: Namespaces, SA/RBAC, Secrets, PVCs, ConfigMaps, Pods, Jobs,    │
+│    Helm releases, SCC, ClusterRoles, CRDs (Prometheus-operator from GitHub) │
+│  - `kubectl cp` exec stream to data-access Pod (6443/TCP, TLS)              │
+│         │                                                                    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  WORKLOAD NAMESPACE: llmdbench (default)                                     │
+│  NetworkPolicy: NONE - every pod reachable from anywhere in the cluster      │
+│  PodSecurity labels: audit/warn = privileged                                 │
+│                                                                              │
+│  [Harness Launcher Pod] (ephemeral, per run)                                 │
+│  - Image: ghcr.io/llm-d/llm-d-benchmark (Debian python:3.13.5-slim)         │
+│  - ServiceAccount: inference-perf-runner (SCC restricted)                   │
+│  - Optional: driver kubeconfig from Secret -> ~/.kube/config                │
+│      !! pod may act with the operator's FULL cluster identity               │
+│  - Env secrets: HF_TOKEN, HARNESS_API_KEY, envFromSecrets                   │
+│         │                                                                    │
+│         │ Port: 80/TCP (gateway) or 8000/TCP (vLLM)                          │
+│         │ Protocol: HTTP  (OpenAI /v1/models, /v1/completions,               │
+│         │                  /v1/chat/completions)                             │
+│         │ Encryption: NONE (plaintext)                                       │
+│         │ Auth: None, or Bearer HARNESS_API_KEY                              │
+│         ▼                                                                    │
+│  [Gateway / HTTPRoute] (Istio | agentgateway | epponly) 80/TCP, 300s timeout │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [EPP / InferencePool] (llm-d-router)                                        │
+│  - /metrics: Bearer token from inference-gateway-sa-metrics-reader-secret   │
+│         │                                                                    │
+│         │ Port: 8000/TCP  Protocol: HTTP  Encryption: None                   │
+│         ▼                                                                    │
+│  [vLLM / modelservice Pods] 8000/TCP                                         │
+│  - SA: {model_id_label}; Role {model}-pod-self-labeler (pods get,patch)     │
+│  - Preprocess PATCHes own labels -> kube-apiserver 443/TCP HTTPS            │
+│      !! CERT_NONE when kubeconfig lacks CA (set_llmdbench_environment:956)  │
+│      (SA-token fallback verifies with in-cluster CA)                        │
+│                                                                              │
+│  Harness -> vLLM/EPP /metrics : 8000/TCP HTTP(S), Bearer (EPP)               │
+│  Harness -> Workload PVC /requests : file write                              │
+│  Harness -> kube-apiserver : 6443/TCP HTTPS, SA token or driver kubeconfig   │
+│                                                                              │
+│  [Data-access Pod + ClusterIP Service]                                       │
+│  - Port: 20873/TCP  Protocol: rsync  Encryption: NONE  Auth: NONE           │
+│  - Read-only module /requests on the workload PVC                           │
+│      !! unauthenticated, reachable cluster-wide (no NetworkPolicy)          │
+│                                                                              │
+│  [Prism] (optional) Service 80/TCP -> 8080, HTTP, no auth                    │
+│  [Standalone vLLM Service] (optional) ClusterIP 8000/TCP, HTTP, no auth      │
+│                                                                              │
+│  -- util/deploy scaffold (NOT referenced by CLI) --                          │
+│  [StatefulSet + Service 8080/TCP + Route 443 edge TLS]                       │
+│  - SA: operator-controller-manager                                          │
+│      !! RoleBinding grants pods/exec on ${PROJECT_NAME}-0-0 to              │
+│         Group system:authenticated (any authenticated user)                 │
+│         │                                                                    │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+               │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet egress)                                         │
+│                                                                              │
+│  [huggingface.co]            443/TCP HTTPS TLS 1.2+  Auth: HF_TOKEN          │
+│     gated-model checks, tokenizers, datasets (CLI + harness)                 │
+│  [storage.googleapis.com]    443/TCP HTTPS TLS 1.2+  Auth: Google ADC        │
+│     results store push/pull, gcloud storage cp                               │
+│  [S3 endpoints]              443/TCP HTTPS TLS 1.2+  Auth: AWS credentials   │
+│     optional aws s3 cp results upload                                        │
+│  [prism.llm-d.ai]            443/TCP HTTPS TLS       Auth: none              │
+│     read-only GCS proxy fallback                                             │
+│  [Telemetry receiver]        443/TCP HTTPS TLS       Auth: Bearer OIDC (opt) │
+│     run metadata POST, 30s timeout                                           │
+│  [Helm repos / ghcr.io / cr.agentgateway.dev / raw.githubusercontent.com]   │
+│                              443/TCP HTTPS TLS       Auth: none              │
+│     chart + CRD downloads during standup (CRDs from GitHub `main`)           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- Role: inference-perf-job-creator (namespaced) -> SA inference-perf-runner
+  - batch/jobs: create, get, list, watch, delete, patch, update
+  - core/serviceaccounts: get
+  - core/pods: get, list, watch; pods/log: get; services: get, list
+  - core/secrets (resourceName: EPP metrics-reader Secret): get
+  - apps/deployments, statefulsets; autoscaling/HPAs; keda.sh/scaledobjects: get, list
+  - FMA: apps/deployments patch; fma.llm-d.ai/inferenceserverconfigs get
+- ClusterRole: system:openshift:scc:restricted (pre-existing)
+  -> RoleBinding inference-perf-restricted-scc -> SA inference-perf-runner (use)
+- Role: {model}-pod-self-labeler -> SA {model_id_label}
+  - core/pods: get, patch
+- ClusterRole: allow-thanos-querier-api-access (WVA/KEDA scenarios only)
+  - nonResource /api/v1/{query,query_range,labels,label/*/values,series,
+    metadata,rules,alerts}: get
+  - monitoring.coreos.com/prometheuses/api (k8s): get, create, update
+  - core/namespaces: get
+- Role: ${PROJECT_NAME}-exec-role (util/deploy scaffold)
+  - core/pods/exec (${PROJECT_NAME}-0-0): create
+  -> Group system:authenticated   !! any authenticated user
+- Cluster-scoped objects created at standup: Namespaces, SCC
+  llmdbench-agentgateway (UID 10101, NET_BIND_SERVICE), ClusterRoles,
+  WVA/KEDA RBAC, Prometheus-operator CRDs, gateway providers.
+- Teardown deletes modelservice-* ClusterRoles and bindings.
+
+Service Mesh Configuration:
+- None defined by this component. Gateway provider (Istio / agentgateway /
+  epponly) is installed via helmfile; inference traffic is plain HTTP.
+- No PeerAuthentication, AuthorizationPolicy, or NetworkPolicy templates.
+
+Secrets:
+- llm-d-hf-token (Opaque, key HF_TOKEN) - HF auth; created by CLI standup; no rotation
+- inference-gateway-sa-metrics-reader-secret (SA token) - EPP /metrics Bearer; llm-d-router chart; no rotation
+- harness.apiKeySecret (Opaque, key api-key) - HARNESS_API_KEY; user-provided; no rotation
+- harness.envFromSecrets[*] (Opaque) - object-store / harness creds; user-provided; no rotation
+- Context Secret (context_secret_ref) (Opaque) - base64 driver kubeconfig; CLI; no rotation
+- KEDA TriggerAuthentication secret (Opaque/bearer) - Prometheus auth; user/CLI; no rotation
+- Log-leak guard: secrets must not use LLMDBENCH_ prefix (entrypoint prints LLMDBENCH_* vars)
+
+Crypto / FIPS:
+- No FIPS signals. Harness image Debian OpenSSL (not FIPS-validated); s390x image UBI9.
+- Python ssl/urllib3 defaults; no min TLS version or cipher config.
+- SHA-256 used only for resource naming.
+- Private-key temp files written with delete=False (set_llmdbench_environment.py:972-978).
+
+Key Risks:
+1. Harness Pod may carry the driver's full kubeconfig (blast radius = operator identity).
+2. TLS verification disabled on token login and on kubeconfig-without-CA path.
+3. Unauthenticated plaintext rsync (20873/TCP) on results PVC, reachable cluster-wide.
+4. Plaintext HTTP inference traffic; no NetworkPolicy isolation.
+5. util/deploy scaffold grants pods/exec to system:authenticated if applied.
+6. Non-hermetic image build (unpinned deps, mutable git clones, || true fetches).

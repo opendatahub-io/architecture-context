@@ -1,0 +1,53 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant GW as Inference Gateway (Envoy)<br/>80/TCP HTTP
+    participant EPP as EPP<br/>9002/TCP gRPC TLS (self-signed)
+    participant Redis as Redis<br/>8100/TCP RESP
+    participant Proxy as Decode routing-proxy<br/>8000/TCP HTTP
+    participant Prefill as Prefill vLLM<br/>8000/TCP HTTP
+    participant Decode as Decode vLLM<br/>8001/TCP HTTP
+    participant User as User / Helm
+    participant API as kube-apiserver<br/>443/TCP HTTPS
+    participant Ctrl as ModelService controller
+    participant HF as huggingface.co<br/>443/TCP HTTPS
+    participant Prom as Prometheus
+    participant Grafana as Grafana (quickstart)
+    participant Thanos as Thanos Querier<br/>9091/TCP HTTPS
+
+    rect rgb(235, 245, 255)
+    Note over Client,Decode: Flow 1 - Inference request (P/D disaggregated, NIXL preset)
+    Client->>GW: POST /v1/chat/completions<br/>HTTP, no TLS, no auth
+    GW->>EPP: ext-proc (envoy.service.ext_proc.v3)<br/>TLS, insecureSkipVerify, no auth
+    opt KV-cache scorer enabled
+        EPP->>Redis: KV-cache index lookup<br/>RESP plaintext, no auth
+        Redis-->>EPP: cached prefix locations
+    end
+    EPP-->>GW: selected endpoint (prefix w=2, load w=1)
+    GW->>Proxy: Forward to InferencePool target<br/>HTTP :8000, no auth
+    opt P/D triggered (prompt length > threshold)
+        Proxy->>Prefill: Prefill request<br/>HTTP :8000, no auth
+        Prefill->>Decode: KV-cache transfer<br/>NIXL/UCX :5557 side channel, plaintext
+    end
+    Proxy->>Decode: Forward to local vLLM<br/>HTTP :8001
+    Decode-->>Proxy: Completion
+    Proxy-->>GW: Response
+    GW-->>Client: JSON response
+    end
+
+    rect rgb(240, 255, 240)
+    Note over User,HF: Flow 2 - ModelService reconciliation
+    User->>API: create ModelService<br/>HTTPS TLS, user credentials
+    Ctrl->>API: watch ModelService, read preset ConfigMap<br/>HTTPS TLS, SA token
+    Ctrl->>API: create Deployments, Services, SA, RoleBinding,<br/>InferencePool, InferenceModel, HTTPRoute
+    Prefill->>HF: download model weights<br/>HTTPS TLS, Bearer HF_TOKEN
+    Decode->>HF: download model weights<br/>HTTPS TLS, Bearer HF_TOKEN
+    EPP->>HF: download tokenizer<br/>HTTPS TLS, Bearer HF_TOKEN
+    end
+
+    rect rgb(255, 248, 230)
+    Note over Prom,Thanos: Flow 3 - Metrics collection
+    Prom->>Proxy: GET /metrics (vllm port 8000)<br/>HTTP, no auth
+    Prom->>EPP: GET /metrics :9090<br/>HTTP, Bearer SA token (TokenReview/SAR)
+    Grafana->>Thanos: PromQL query :9091<br/>HTTPS, tlsSkipVerify, Bearer SA token
+    end

@@ -1,0 +1,157 @@
+training-operator (Kubeflow Training Operator v1) - Security Network Diagram
+Source: architecture/rhoai-3.7/training-operator.md (commit aec3970, branch rhoai-3.7)
+Deployment: Deployment kubeflow-training-operator, namespace opendatahub (platform apps ns),
+            1 replica, no leader election, Istio sidecar injection disabled
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  USERS (Authenticated via OpenShift OAuth / kube RBAC)                       │
+│                                                                              │
+│  [Data Scientist: Training SDK / workbench / CodeFlare SDK / oc]             │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: OpenShift OAuth bearer token / SA token                      │
+│         │ AuthZ: aggregated training-edit / training-view (via edit/admin/   │
+│         │        view) -- NOTE: jaxjobs missing, stale mxjobs listed         │
+│         ▼                                                                    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [kube-apiserver]                                                            │
+│  - Stores kubeflow.org/v1 PyTorchJob, TFJob, XGBoostJob, PaddleJob, JAXJob,  │
+│    MPIJob (Namespaced)                                                       │
+│  - ValidatingWebhookConfiguration:                                           │
+│      kubeflow-validator.training-operator.kubeflow.org                       │
+│      failurePolicy: Fail, sideEffects: None, CREATE/UPDATE                   │
+│      (no webhook for MPIJob; no mutating webhooks)                           │
+│         │                                                                    │
+│         │ Port: 443/TCP (Service) → 9443/TCP (pod)                           │
+│         │ Protocol: HTTPS (AdmissionReview)                                  │
+│         │ Encryption: TLS min/ciphers from APIServer tlsSecurityProfile      │
+│         │             (default Intermediate: TLS 1.2 + ECDHE AEAD;           │
+│         │              Modern: TLS 1.3; read once at startup)                │
+│         │ Auth: Server TLS only; kube-apiserver trusts injected caBundle     │
+│         ▼                                                                    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: opendatahub                                             │
+│                                                                              │
+│  [training-operator pod  (/manager)]                                         │
+│  - ServiceAccount: kubeflow-training-operator                                │
+│  - runAsUser 65532, allowPrivilegeEscalation: false                          │
+│  - GOMEMLIMIT=460MiB, memory limit 512Mi                                     │
+│  - Listeners:                                                                │
+│      :9443/TCP HTTPS  webhook (/validate-kubeflow-org-v1-{jax,paddle,        │
+│                        pytorch,tf,xgboost}job)                               │
+│      :8080/TCP HTTP   /metrics  -- NO TLS, NO AUTH (SecureServing unset)     │
+│      :8081/TCP HTTP   /healthz, /readyz (readyz gated on certs + webhook)    │
+│  - Service kubeflow-training-operator: 443→9443 only (RHOAI removes 8080)    │
+│                                                                              │
+│  Inbound:                                                                    │
+│    Prometheus (openshift-monitoring, PodMonitor                              │
+│    training-operator-metrics-monitor) ──► :8080/TCP HTTP, plaintext, no auth │
+│    Kubelet probes ─────────────────────► :8081/TCP HTTP                     │
+│                                                                              │
+│  Outbound:                                                                   │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS (REST + watch)                                     │
+│         │ Encryption: TLS 1.2+ (client-go, in-cluster CA)                    │
+│         │ Auth: SA token; ClusterRole kubeflow-training-operator             │
+│         │ Purpose: watch job CRs + labeled children; CRUD Pods, Services,    │
+│         │   ConfigMaps, SAs, Roles, RoleBindings, NetworkPolicies, HPAs,     │
+│         │   PodGroups; patch VWC caBundle; GET APIServer/cluster             │
+│         ▼                                                                    │
+│  [kube-apiserver]                                                            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACES (user data-science projects) - created by reconcilers     │
+│                                                                              │
+│  PyTorchJob (per-job NetworkPolicy, server-side applied, owned by job)       │
+│    [Worker init container] ──► Cluster DNS 53/UDP (nslookup master svc)      │
+│    [Worker pods] ──► [Master headless Svc]                                   │
+│         Port: 23456/TCP   Protocol: c10d / NCCL   Encryption: None           │
+│         Auth: None; ingress limited to same-job pods                         │
+│    NetworkPolicy ingress allow: same-job pods (all ports),                   │
+│                                 openshift-monitoring on 8080/TCP             │
+│                                 all other ingress denied                     │
+│                                                                              │
+│  TFJob / XGBoostJob / PaddleJob / JAXJob / MPIJob  (NO NetworkPolicy)        │
+│    [Worker pods] ──► [Master/Chief/PS/Coordinator headless Svc]              │
+│         Ports: TF 2222, JAX 6666, Paddle 36543, MPI 9999 /TCP                │
+│         Encryption: None (framework-dependent)   Auth: None                  │
+│         RISK: reachable from any in-cluster peer unless namespace policy     │
+│                                                                              │
+│  MPIJob launcher                                                             │
+│    [Launcher pod] ──► kube-apiserver 6443/TCP HTTPS (kubectl exec workers)   │
+│         Auth: per-job SA <mpijob>-launcher, Role pods get/list/watch,        │
+│               pods/exec create                                               │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (accessed by kubelet on behalf of created pods)           │
+│                                                                              │
+│  [Container registries]  443/TCP HTTPS, TLS, pull secrets                    │
+│  - User training images                                                      │
+│  - PyTorch init image = operator image (overridden in RHOAI)                 │
+│  - MPI kubectl-delivery: ghcr.io/kubeflow/training-v1/kubectl-delivery:latest│
+│    (NOT overridden in RHOAI; mutable upstream tag; breaks air-gapped)        │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+No Routes, Ingresses, HTTPRoutes or Gateways: the operator is not externally exposed.
+
+RBAC Summary:
+- ClusterRole: kubeflow-training-operator  (bound by ClusterRoleBinding to SA kubeflow-training-operator)
+  - "" configmaps: create, list, update, watch
+  - "" events, pods: create, delete, get, list, patch, update, watch
+  - "" pods/exec: create                                  <-- escalation-relevant, cluster-wide
+  - "" serviceaccounts: create, get, list, watch
+  - "" services: create, delete, get, list, watch
+  - admissionregistration.k8s.io validatingwebhookconfigurations: get, list, update, watch
+  - autoscaling horizontalpodautoscalers: create, delete, get, list, patch, update, watch
+  - kubeflow.org jaxjobs, mpijobs, paddlejobs, pytorchjobs, tfjobs, xgboostjobs:
+      create, delete, get, list, patch, update, watch
+  - kubeflow.org */finalizers: update;  */status: get, patch, update
+  - rbac.authorization.k8s.io roles, rolebindings: create, list, update, watch   <-- escalation-relevant
+  - scheduling.volcano.sh podgroups: create, delete, get, list, patch, update, watch
+  - scheduling.x-k8s.io podgroups: create, delete, get, list, patch, update, watch
+  - config.openshift.io apiservers (resourceNames: cluster): get
+  - networking.k8s.io networkpolicies: create, delete, get, list, patch, update, watch
+- Role (opendatahub): kubeflow-training-operator-webhook
+  - "" secrets: get, list, update, watch  (bound to SA kubeflow-training-operator)
+- Runtime Role (user ns): <mpijob>-launcher
+  - "" pods: get, list, watch;  pods/exec: create  (bound to SA <mpijob>-launcher)
+- Aggregated user roles:
+  - kubeflow-training-edit (aggregate-to-edit/admin): mpijobs, tfjobs, pytorchjobs, mxjobs,
+    xgboostjobs, paddlejobs: create, delete, get, list, patch, update, watch; /status get
+  - kubeflow-training-view (aggregate-to-view): same kinds: get, list, watch
+  - Gap: jaxjobs missing; mxjobs stale
+
+Service Mesh Configuration:
+- None. Istio sidecar injection disabled on the operator pod; no PeerAuthentication
+  or AuthorizationPolicy shipped.
+
+Network Policies:
+- Per-PyTorchJob NetworkPolicy (created at runtime) - see tenant section.
+- No NetworkPolicy for the operator pod itself or for other job kinds.
+
+Secrets:
+- kubeflow-training-operator-webhook-cert (Opaque; kustomize secretGenerator placeholder)
+  - Populated in-process by OPA cert-controller: self-signed CA "training-operator-ca"
+    + serving keypair; DNS SAN kubeflow-training-operator.<ns>.svc
+  - Mounted read-only at /tmp/k8s-webhook-server/serving-certs
+  - CA injected into VWC caBundle; auto-rotated
+
+Crypto / FIPS:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime -tags strictfipsruntime,
+  dynamically linked against UBI9 OpenSSL; digest-pinned ubi9 builder and ubi-minimal:9.8
+- TLS: Go crypto/tls, min version/ciphers from cluster tlsSecurityProfile (fails closed
+  on unmappable Custom ciphers). Old profile maps to TLS 1.2 + Go default ciphers.
+- No InsecureSkipVerify, MD5/SHA1 or JWT usage detected.
+- Hermetic Konflux build: gomod + rpm prefetch, rpms.lock.yaml, multi-arch.
+
+Key Risks:
+1. /metrics on :8080 is cleartext and unauthenticated (TLSOpts have no effect).
+2. Only PyTorchJob pods are isolated by NetworkPolicy; other frameworks are open in-cluster.
+3. Cluster-wide pods/exec + Role/RoleBinding create on the operator SA.
+4. Webhook failurePolicy Fail + single replica: job CREATE/UPDATE blocked during outage.
+5. MPIJob has no admission webhook; PyTorchJob update validation compares new vs new
+   (oldJob := newObj), so RunPolicy immutability is not enforced; JAXJob ignores old object.
+6. MPI kubectl-delivery image pulled from ghcr.io with :latest tag.
+7. TLS profile read once at startup; profile changes need an operator restart.

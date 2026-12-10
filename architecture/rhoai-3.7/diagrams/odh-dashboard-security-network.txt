@@ -1,0 +1,181 @@
+ODH DASHBOARD (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/odh-dashboard.md
+Repo:   red-hat-data-services/odh-dashboard @ 51525d2 (branch rhoai-3.7)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User Browser]                                                              │
+│      │                                              │                        │
+│      │ Port: 443/TCP                                │ Port: 443/TCP          │
+│      │ Protocol: HTTPS                              │ Protocol: HTTPS        │
+│      │ Encryption: TLS (at Gateway)                 │ Encryption: Edge TLS,  │
+│      │ Auth: Platform Gateway auth                  │   HSTS max-age=1y      │
+│      │       (outside this repo)                    │ Auth: None             │
+│      ▼                                              ▼                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (openshift-ingress)                                                 │
+│                                                                              │
+│  [data-science-gateway]                      [OpenShift Router]              │
+│  - Gateway API, HTTPRoute rhods-dashboard    - Legacy Routes:                │
+│  - Host: gateway domain (GatewayConfig)        rhods-dashboard,              │
+│  - TLS mode: SIMPLE, re-encrypt to 8443        data-science-gateway          │
+│      │                                       - Edge TLS, insecure→Redirect   │
+│      │ Port: 8443/TCP                               │                        │
+│      │ Protocol: HTTPS                              │ Port: 8080/TCP         │
+│      │ Encryption: TLS (service-ca cert)            │ Protocol: HTTP         │
+│      │ Auth: Bearer token                           │ Encryption: NONE       │
+│      ▼                                              ▼                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  APPLICATIONS NAMESPACE  (NetworkPolicy: dashboard-allow-ports, R5 reduced)  │
+│                                                                              │
+│  ┌─ Pod: rhods-dashboard (2 replicas, SA: rhods-dashboard, PDB) ─────────┐   │
+│  │                                                                       │   │
+│  │  [kube-rbac-proxy]  8443/TCP HTTPS                                    │   │
+│  │  - Cert: dashboard-proxy-tls (service-ca, auto-rotate)                │   │
+│  │  - TLS: OpenShift APIServer TLS profile                               │   │
+│  │  - AuthN: TokenReview  AuthZ: SAR list projects.project.openshift.io  │   │
+│  │        │                                                              │   │
+│  │        │ Port: 8080/TCP (127.0.0.1 loopback)                          │   │
+│  │        │ Protocol: HTTP   Encryption: None (pod-local)                │   │
+│  │        │ Headers: x-forwarded-access-token, X-Auth-Request-User/Groups│   │
+│  │        ▼                                                              │   │
+│  │  [odh-dashboard Node backend]  Fastify 5 / Node 22, DEFAULT:PQ policy │   │
+│  │                                                                       │   │
+│  │  [core-bff]  8943/TCP HTTPS (pkg/tls; cert dashboard-proxy-tls)       │   │
+│  │  - Auth: user token header (--auth-method=user_token)                 │   │
+│  │  - NOTE: NetworkPolicy allows ingress to 8943 from ANY namespace      │   │
+│  └───────────────────────────────────────────────────────────────────────┘   │
+│        │                                                                     │
+│        │ Port: 8043-9243/TCP                                                 │
+│        │ Protocol: HTTPS   Encryption: TLS (service-ca <module>-proxy-tls)   │
+│        │ Auth: x-forwarded-access-token (user token)                         │
+│        ▼                                                                     │
+│  [Module BFFs]  one Deployment + Service + SA each                           │
+│   model-registry 8043 | gen-ai 8143 | maas 8243 | mlflow 8343                │
+│   eval-hub 8543 | automl 8643 | autorag 8743 | agent-ops 8843                │
+│   notebooks 9043 | data-registry 9143 | data-connect-hub 9243                │
+│   - TLS: pkg/tls (APIServer profile, fallback Intermediate TLS1.2+,          │
+│          cert hot reload)                                                    │
+│   - AuthZ: user RBAC; SSAR in gen-ai (RequireAccessToService),               │
+│            agent-ops (RequireAccessToAgent)                                  │
+│   - Opt-in --insecure-skip-verify (gen-ai, agent-ops), default false         │
+│                                                                              │
+│  [dashboard-redirect]  nginx 1.26, 2 replicas, unprivileged                  │
+│   - 8080/TCP HTTP, 301 → gateway hostname, deprecation page; no auth         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE (opendatahub)                                            │
+│                                                                              │
+│  [dashboard-operator]  SA: odh-dashboard-operator, leader election on        │
+│   - 8443/TCP HTTPS /metrics  (cert-manager cert; TokenReview/SAR filter)     │
+│   - 8081/TCP HTTP  /healthz, /readyz  (no auth, no TLS)                      │
+│   - 9443/TCP HTTPS /validate-dashboard (cert-manager; DISABLED by default,   │
+│                    --enable-webhook=false; Service 443→9443)                 │
+│   - TLS resolver: APIServer profile, X25519MLKEM768, fail-closed on          │
+│                   Forbidden/unknown profile, defaults on NotFound/transient  │
+│        │                                                                     │
+│        │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+               │
+│        │ Auth: ServiceAccount token (watch + Server-Side Apply)              │
+│        ▼                                                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE                                                               │
+│                                                                              │
+│  [Kubernetes API Server]  6443/TCP HTTPS TLS 1.2+                            │
+│   - Real policy decision point: all dashboard/BFF calls carry the user's     │
+│     Bearer token; operator uses its SA token                                 │
+│   - Calls webhook 9443/TCP (mTLS, cert-manager CA) when enabled              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  IN-CLUSTER / EXTERNAL SERVICES (egress)                                     │
+│                                                                              │
+│  [Thanos / Prometheus]   openshift-monitoring  9091-9092/TCP HTTPS  Bearer   │
+│  [DSPA / Model Registry / MLflow]              8443/TCP HTTPS TLS   Bearer   │
+│  [Feast registry]  ns label opendatahub.io/feast=true                        │
+│                    6572-6573/TCP HTTPS  *** TLS VERIFICATION DISABLED ***    │
+│                    (rejectUnauthorized=false; user Bearer token sent)        │
+│  [Llama Stack / MaaS / TrustyAI / NeMo / MCP / S3]                           │
+│                    80, 443/TCP HTTP/HTTPS  TLS 1.2+  Bearer / AWS keys       │
+│  [Milvus / pgvector]  gRPC / PostgreSQL, varies, creds from Secret           │
+│  [DNS]  5353/UDP,TCP                                                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+NetworkPolicy (manifests/base/networkpolicy.yaml) - "R5 reduced posture":
+- Egress to 0.0.0.0/0 on 6443, 80, 443
+- Egress to module ports 8043-9243 in ANY namespace
+- Ingress to core-bff 8943 from ANY namespace
+- Egress to Feast 6572-6573 (ns labelled opendatahub.io/feast=true)
+- Egress to openshift-monitoring 9091-9092, DNS 5353
+
+RBAC Summary:
+- ClusterRole: odh-dashboard-operator-role (~65 rules; escalation-capable)
+  - components.platform.opendatahub.io: dashboards, /status, /finalizers
+      get, list, watch, update, patch
+  - core: configmaps, secrets, services, serviceaccounts, PVCs, namespaces
+      create, get, list, watch, update, patch, delete
+  - apps/policy: deployments, poddisruptionbudgets - full CRUD
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles,
+      rolebindings - full CRUD
+  - networking.k8s.io / route.openshift.io / gateway.networking.k8s.io:
+      networkpolicies, ingresses, routes, httproutes - full CRUD
+  - apiextensions.k8s.io: customresourcedefinitions
+      create, get, list, watch, patch
+  - oauth/console/perses.dev/image/template/apps.openshift.io:
+      oauthclients, consolelinks, persesdashboards, imagestreams, templates,
+      deploymentconfigs - full CRUD
+  - kubeflow.org: notebooks, workspaces, workspacekinds - full CRUD
+  - serving.kserve.io / modelregistry / nim: servingruntimes,
+      modelregistries, accounts - full CRUD
+  - authentication/authorization.k8s.io: tokenreviews, subjectaccessreviews
+      create
+  - DSC/DSCI/infrastructure/feast/mlflow/trustyai/OLM/config.openshift.io:
+      read-only (get, list, watch)
+  - agents.x-k8s.io / MCP / opentelemetry.io: get, list, watch, patch
+- ClusterRoleBinding odh-dashboard-operator-rolebinding
+    → SA odh-dashboard-operator (opendatahub)
+- ClusterRoleBinding auth-delegator (rhoai overlay)
+    → system:auth-delegator for SA rhods-dashboard
+- ClusterRoleBinding odh-dashboard-<module>
+    → ClusterRole odh-dashboard-<module> for SA odh-dashboard-<module>
+
+Authentication & Authorization:
+- Dashboard 8443 (/, /api, /_mf, /wss): TokenReview at kube-rbac-proxy,
+    SAR list projects.project.openshift.io
+- Backend → K8s API: user Bearer (x-forwarded-access-token), user RBAC
+- core-bff / Module BFFs: user token header; SSAR in gen-ai, agent-ops
+    (BFF --auth-method=internal would use shared pod SA instead)
+- Operator /metrics: TokenReview/SAR (metrics-reader role)
+- /validate-dashboard: API server client; singleton + trusted-writer checks
+- Legacy redirect: public, no auth
+- Dev-only: /api/dev-impersonate (devFlags)
+
+Service Mesh Configuration:
+- None. No Istio PeerAuthentication/AuthorizationPolicy is used; transport
+  security is per-service TLS with service-ca / cert-manager certificates.
+
+Secrets:
+- dashboard-proxy-tls (kubernetes.io/tls) - kube-rbac-proxy + core-bff serving
+    cert; service-ca; auto-rotate
+- <module>-proxy-tls (kubernetes.io/tls) - module BFF serving certs;
+    service-ca; auto-rotate with hot reload
+- dashboard-operator-metrics-tls (kubernetes.io/tls) - operator metrics;
+    cert-manager self-signed issuer; auto-rotate
+- dashboard-operator-webhook-cert (kubernetes.io/tls) - webhook serving cert;
+    cert-manager; auto-rotate
+- NIM account secret (Opaque) - NVIDIA NIM API key; controller/user; no rotation
+- Sealights token (build secret) - coverage instrumentation, sealights variant
+- Trusted CA bundle: odh-trusted-ca-bundle
+    (SSL_CERT_FILE=/etc/pki/tls/custom-certs/tls-ca-bundle.pem)
+
+Crypto / FIPS:
+- Go images: CGO_ENABLED=1, -tags strictfipsruntime, ubi9/ubi-minimal-pqc
+- Node image: update-crypto-policies DEFAULT:PQ
+- PQ hybrid key exchange: X25519MLKEM768
+- No MD5/SHA1 found
+
+Notable Risks:
+1. Feast client sends user Bearer token without TLS server verification
+   (backend/src/routes/api/featurestores/featureStoreUtils.ts:559).
+2. Admission webhook disabled by default; singleton relies on CRD CEL rule.
+3. Permissive NetworkPolicy (see above).
+4. Opt-in --insecure-skip-verify on gen-ai / agent-ops outbound calls.
+5. Operator ClusterRole can create ClusterRoleBindings (escalation-capable).
+6. ai-safety image is built but not deployed by the operator.

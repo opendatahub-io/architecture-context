@@ -1,0 +1,43 @@
+sequenceDiagram
+    autonumber
+    participant User as User / Platform
+    participant K8s as kube-apiserver<br/>443/TCP HTTPS TLS
+    participant Op as modelexpress-operator<br/>(OpenShift build)
+    participant Srv as modelexpress-server<br/>8001/TCP gRPC (h2c or TLS 1.2+)
+    participant Store as Redis 6379/TCP RESP<br/>or K8s backend CRs
+    participant Tgt as Target worker<br/>(Python client)
+    participant Src as Source worker<br/>(holds weights in GPU)
+    participant Ext as HF / NGC / S3<br/>443/TCP HTTPS
+    participant Prom as Prometheus<br/>(openshift-monitoring)
+
+    Note over User,Op: Flow 1 - Reconcile a ModelExpressServer
+    User->>K8s: Create ModelExpressServer (CEL validation)<br/>HTTPS 443, TLS 1.2+, user token
+    Op->>K8s: Watch CR + owned metadata, read APIServer TLS profile<br/>HTTPS 443, SA token
+    Op->>K8s: SSA SA/Role/RoleBinding, auth-delegator CRB + finalizer,<br/>PVC, Deployment, Service, NetworkPolicy
+    Op->>K8s: Patch status (endpoint, Ready, NetworkPolicyReady)
+
+    Note over Tgt,Src: Flow 2 - Worker cold start via P2P discovery
+    Tgt->>Srv: ListSources / GetMetadata<br/>gRPC 8001, none or TLS, optional projected SA token
+    opt security.mode = enforce
+        Srv->>K8s: TokenReview (audience + ns:sa allowlist)<br/>HTTPS 443, server SA token (auth-delegator)
+        K8s-->>Srv: Authenticated identity (cached in moka)
+    end
+    Srv->>Store: Read P2P metadata<br/>RESP (rediss:// optional) or HTTPS ModelMetadata CRs
+    Store-->>Srv: Source NIXL/RDMA metadata
+    Srv-->>Tgt: Source list
+    Tgt->>Src: WorkerService manifest exchange (gRPC, worker-defined port)
+    Src-->>Tgt: NIXL RDMA weight transfer (GPU-to-GPU, bypasses coordinator)
+    Tgt->>Srv: PublishMetadata (joins source pool)<br/>gRPC 8001, optional SA token
+
+    Note over Tgt,Ext: Flow 3 - Server-cache model download
+    Tgt->>Srv: EnsureModelDownloaded<br/>gRPC 8001
+    Srv->>Ext: Download model<br/>HTTPS 443, OpenSSL TLS, HF_TOKEN / NGC_API_KEY / SigV4
+    Ext-->>Srv: Model files (written to cache PVC)
+    Srv-->>Tgt: StreamModelFiles (gRPC stream)
+
+    Note over Prom,Srv: Flow 4 - Metrics scraping
+    Prom->>Op: GET /metrics<br/>HTTPS 8443, service-CA TLS, bearer token
+    Op->>K8s: TokenReview + SubjectAccessReview (get /metrics)
+    Op-->>Prom: mxop_* metrics
+    Prom->>Srv: GET /metrics<br/>HTTP 9401, plaintext, no auth
+    Srv-->>Prom: OpenMetrics

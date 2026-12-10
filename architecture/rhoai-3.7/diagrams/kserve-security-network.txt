@@ -1,0 +1,271 @@
+KServe (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/kserve.md (commit dfa3588, branch rhoai-3.7, upstream KServe v0.21.0)
+Generated: 2026-12-10
+
+================================================================================
+ A. DATA PLANE - INFERENCE TRAFFIC
+================================================================================
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Inference Client]                                                          │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS (REST) / gRPC                                      │
+│         │ Encryption: TLS (terminated at Gateway, SIMPLE mode)               │
+│         │ Auth: Gateway auth policy - Kuadrant AuthPolicy / kube-rbac-proxy  │
+│         │       (configured by odh-model-controller, external to KServe)     │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform-owned, not shipped by KServe)                             │
+│                                                                              │
+│  [Platform Gateway - data-science-gateway, Envoy / OSSM]                     │
+│  - Listener: 443/TCP HTTPS                                                   │
+│  - Routes: per-ISVC HTTPRoute, per-LLMISVC HTTPRoute → InferencePool         │
+│  - All HTTPRoute / Ingress / Route objects are created at runtime by         │
+│    controllers; no static ingress ships in the manifests                     │
+│  - Alternative: networking.k8s.io Ingress (RawIngressReconciler)             │
+│  - Legacy: Knative / Istio VirtualService (serverless mode)                  │
+│         │                                         │                          │
+│   ISVC path                                 LLMISVC path                     │
+│         │ Port: 8080/TCP                          │ (a) ext-proc → EPP       │
+│         │ Protocol: HTTP / h2c (gRPC)             │     Protocol: gRPC       │
+│         │ Encryption: none in-cluster             │     Encryption: TLS when │
+│         │   (TLS ends at Gateway)                 │       enabled            │
+│         │ Auth: none at model server              │ (b) → vLLM 8000/8443 TCP │
+│         ▼                                         │     HTTPS, LLMISVC TLS   │
+│                                                   │     on by default;       │
+│                                                   │     backend TLS via      │
+│                                                   │     DestinationRule      │
+│                                                   ▼                          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (Data Science Project)                                     │
+│                                                                              │
+│  [ISVC model-server pod]                 [LLMISVC llm-d workloads]           │
+│  - Container: kserve-container 8080/TCP  - EPP scheduler (InferencePool)     │
+│  - gRPC OIP v2 8081/TCP (Python default) - vLLM decode / prefill pods,       │
+│  - NO auth middleware in model server      Deployment / LWS / DisaggregatedSet│
+│  - Init: storage-initializer (Python)    - Routing sidecar → prefill         │
+│  - Sidecar: kserve-agent 9081/TCP        - NetworkPolicy: ALLOW-ALL by       │
+│    (logger / batcher / model puller)       default; strict policy opt-in via │
+│                                            EnableLLMInferenceServiceStrict-  │
+│                                            NetworkPolicy                     │
+│                                          - Metrics scrape by EPP/Prometheus: │
+│                                            HTTPS, InsecureSkipVerify unless  │
+│                                            sidecar supports cert rotation    │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (verification configurable / insecure opt-in)      │
+│         │ Auth: credentials from Secret / ServiceAccount                     │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Egress)                                                  │
+│                                                                              │
+│  [S3-compatible storage]       443/TCP HTTPS  AWS keys / IAM                 │
+│  [GCS / Azure Blob / File]     443/TCP HTTPS  SA JSON / AZ_CLIENT_SECRET     │
+│  [Hugging Face / ModelScope]   443/TCP HTTPS  HF_TOKEN / MODELSCOPE_API_TOKEN│
+│  [OCI registries]              443/TCP HTTPS  Pull secret / token;           │
+│                                               insecure opt-in                │
+│  [HDFS / WebHDFS]              configurable   Kerberos (HDFS_SECRET_DIR)     │
+│  [Git]                         443/TCP HTTPS  GIT_PASSWORD                   │
+│  [Payload logger sink]         configurable   CloudEvents HTTP/HTTPS;        │
+│                                               optional TLS, TlsSkipVerify    │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+ B. INFERENCEGRAPH ROUTER PATH
+================================================================================
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL                                                                    │
+│  [Client]                                                                    │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: Route TLS              │
+│         │ Auth: Bearer token (required when --enable-auth)                   │
+│         ▼                                                                    │
+│  [OpenShift Route - InferenceGraph]  TLS: edge / reencrypt                   │
+│         │ Port: 8080/TCP  Protocol: HTTP or HTTPS                            │
+│         │ Encryption: optional router TLS - TLS 1.2 floor, cluster profile,  │
+│         │             curve prefs, HTTP/2 disabled on TLS                    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE                                                            │
+│  [InferenceGraph router - cmd/router]                                        │
+│  - Sequence / Switch / Ensemble / Splitter                                   │
+│  - AuthN: TokenReview, AuthZ: SubjectAccessReview on InferenceGraph          │
+│  - 401 on missing / invalid token                                            │
+│         │                              │                                     │
+│         │ 6443/TCP HTTPS TLS           │ service port HTTP/HTTPS             │
+│         │ Router SA token              │ per-service TLS, forwarded headers  │
+│         ▼                              ▼                                     │
+│  [kube-apiserver]               [Step InferenceServices]                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+ C. CONTROL PLANE
+================================================================================
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  USERS / PLATFORM                                                            │
+│  [User / Dashboard]                      [RHOAI Operator]                    │
+│         │ 6443/TCP HTTPS TLS 1.2+               │ 6443/TCP HTTPS TLS         │
+│         │ User Bearer token                     │ Operator SA                │
+│         │ (create ISVC / LLMISVC / IG)          │ (create Kserve CR)         │
+│         ▼                                       ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│  [kube-apiserver 6443/TCP]                                                   │
+│         │                                                                    │
+│         │ Admission calls - Port: 443/TCP (svc) → 9443/TCP                   │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS, OpenShift service-serving cert (service-ca)       │
+│         │ Auth: kube-apiserver admission client                              │
+│         │ failurePolicy: Fail on ALL webhooks                                │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  APPLICATIONS NAMESPACE (overlay default: opendatahub)                       │
+│                                                                              │
+│  [kserve-controller-manager]  SA: kserve-controller-manager                  │
+│  - Webhook: kserve-webhook-server-service 443 → 9443/TCP                     │
+│      ISVC defaulter/validator, /mutate-pods, TM/IG/SR/CSR validators         │
+│  - Metrics: 8443/TCP HTTPS, --metrics-secure (TokenReview/SAR);              │
+│      kube-rbac-proxy removed by ODH overlay                                  │
+│  - Probes: 8081/TCP HTTP, no auth                                            │
+│                                                                              │
+│  [llmisvc-controller-manager]  SA: $(llmisvc-serviceAccountName)             │
+│  - Webhook: llmisvc-webhook-server-service 443/TCP                           │
+│      /convert (v1alpha1 ↔ v1alpha2), LLMISVC + Config mutate/validate        │
+│  - Metrics: llmisvc-controller-manager-service 8443/TCP HTTPS                │
+│                                                                              │
+│  [kserve-localmodel-controller-manager]  (optional model cache)              │
+│  - Webhook: LocalModelCache / NamespaceCache validators (incl. DELETE)       │
+│  [kserve-localmodelnode-agent]  DaemonSet, node-local PVs                    │
+│                                                                              │
+│  Controller NetworkPolicies (ODH overlay):                                   │
+│  - Ingress: webhooks/probes from host-network; metrics from monitoring ns    │
+│  - Egress: allow-all                                                         │
+│                                                                              │
+│  All controllers → kube-apiserver: 6443/TCP HTTPS TLS 1.2+, SA token         │
+│  TLS min version / ciphers resolved from OpenShift APIServer                 │
+│  TLSSecurityProfile (fallback: Intermediate), watched via ProfileWatcher     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE                                                          │
+│  [kserve-module-controller-manager]                                          │
+│  - Probes: 8081/TCP                                                          │
+│  - SSA of embedded manifests → kube-apiserver 6443/TCP                       │
+│  - MOST PRIVILEGED IDENTITY: bind / escalate on (cluster)roles, CRUD on      │
+│    CRDs, webhook configurations, SCCs, cert-manager issuers                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING                                                                  │
+│  [Prometheus] ──► 8443/TCP HTTPS, Bearer → TokenReview/SAR                   │
+│                   (kserve-metrics-reader: /metrics get)                      │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+ RBAC SUMMARY (ClusterRoles)
+================================================================================
+
+- kserve-manager-role  ← kserve-controller-manager (ClusterRoleBinding)
+  - serving.kserve.io: inferenceservices, inferencegraphs, trainedmodels,
+    servingruntimes, clusterservingruntimes, clusterstoragecontainers
+    (+finalizers, status): create, delete, get, list, patch, update, watch
+  - core: services, events: full CRUD; configmaps: create, get, update;
+    namespaces, pods: get, list, watch; secrets, serviceaccounts: get
+  - apps/deployments, autoscaling/HPA, gateway httproutes, keda scaledobjects,
+    istio virtualservices, ingresses, opentelemetrycollectors, knative
+    services: full CRUD
+- kserve-proxy-role  ← kserve-controller-manager: tokenreviews,
+  subjectaccessreviews: create
+- kserve-metrics-reader: nonResourceURL /metrics: get
+- kserve-llmisvc-manager-role  ← llmisvc SA (RoleBinding in applications ns)
+  - serving.kserve.io: llminferenceservices, llminferenceserviceconfigs: CRUD
+  - core: secrets, serviceaccounts, services: full CRUD
+  - rbac: roles, rolebindings, clusterrolebindings: full CRUD
+  - gateway.networking.k8s.io: gatewayclasses, gateways, httproutes: CRUD
+  - inference.networking.*: inferencepools, inferenceobjectives, ...: CRUD
+  - leaderworkersets, disaggregatedsets, deployments, HPA, leases,
+    scaledobjects, ingresses, resourceclaims: CRUD
+  - CRDs: get, list, watch
+- kserve-localmodel-manager-role  ← kserve-localmodel-controller-manager
+  - PVs, PVCs, batch/jobs, localmodel* CRs: full CRUD
+- kserve-localmodelnode-agent-role: jobs, localmodelnodes CRUD; read others
+- kserve-kernelcache-nodegroup-manager: clusterroles bind; roles,
+  rolebindings CRUD; secrets / serviceaccounts write; kernelcache* CRUD
+- kserve-kernelcache-token-requester: serviceaccounts/token create
+- kserve-module-manager-role  ← kserve-module-controller-manager (CRB)
+  - rbac.authorization.k8s.io clusterroles/bindings, roles/bindings:
+    full CRUD + BIND + ESCALATE
+  - apiextensions CRDs, admissionregistration webhook configs, SCCs,
+    cert-manager certificates/issuers/clusterissuers: full CRUD
+  - secrets: read; writes restricted by resourceNames
+    (kserve-webhook-server-secret, workload-variant-autoscaler-* tokens)
+  - servicemonitors, persesdashboards, telemetrypolicies, templates,
+    NIM accounts, networkpolicies: full CRUD
+- Leader election Roles: kserve-leader-election-role,
+  llmisvc-leader-election-role, kserve-module-leader-election-role
+
+================================================================================
+ AUTHENTICATION & AUTHORIZATION
+================================================================================
+
+- Admission webhooks : kube-apiserver → TLS server cert; failurePolicy Fail
+- Controller /metrics: Bearer → TokenReview / SAR (controller-runtime
+                       secure metrics); NetworkPolicy admits monitoring only
+- /healthz, /readyz  : none (kubelet; NetworkPolicy limits to host-network)
+- IG router /        : Bearer → TokenReview + SAR on InferenceGraph
+- ISVC/LLMISVC infer : delegated to Gateway (Kuadrant AuthPolicy /
+                       kube-rbac-proxy via odh-model-controller);
+                       model servers have NO auth middleware
+- Kubernetes API     : ServiceAccount token, per-controller ClusterRoles
+
+================================================================================
+ SERVICE MESH / TLS CONFIGURATION
+================================================================================
+
+- RHOAI default: raw/standard deployment mode with Gateway API
+  (rawDeploymentServiceConfig: Headless)
+- LLMISVC: EnableLLMInferenceServiceTLS (default on) - TLS between gateway,
+  EPP scheduler and vLLM workloads; backend TLS via Istio DestinationRule
+- Istio VirtualService / Knative permissions retained for legacy serverless
+- Webhook certs: OpenShift service-ca (cert-manager removed by ODH overlay);
+  xKS variant (odh-xks) uses cert-manager
+- Cipher compliance follows cluster TLSSecurityProfile
+  (pkg/tls/distro/resolve.go); FIPS: strictfipsruntime + CGO, ubi-minimal-pqc
+
+================================================================================
+ SECRETS
+================================================================================
+
+- kserve-webhook-server-cert (kubernetes.io/tls) - kserve webhook TLS,
+  OpenShift service-serving cert, auto-rotated by service-ca
+- llmisvc webhook serving cert (kubernetes.io/tls) - service-ca, auto-rotate
+- kserve-webhook-server-secret (Opaque) - manifest, no rotation
+- Per-ISVC storage credentials (Opaque) - S3/GCS/Azure/HF, user-provided,
+  bound via ServiceAccount or storage-config, no rotation
+- AZ_CLIENT_SECRET, MODELSCOPE_API_TOKEN, GIT_PASSWORD, HDFS_SECRET_DIR -
+  storage-initializer env / mounts from user Secrets, no rotation
+- LLMISVC workload TLS certs (kubernetes.io/tls) - controller / service-ca;
+  rotation conditional on sidecar --enable-cert-reload
+- KernelCache SA tokens - projected TokenRequest, auto-rotated
+- kserve-luks-password - Trustee/KBS reference for confidential model disks
+
+================================================================================
+ KNOWN RISKS
+================================================================================
+
+1. InsecureSkipVerify paths (all gated):
+   - pkg/logger/worker.go:120                  logger TlsSkipVerify
+   - pkg/kernelcache/registry/transport.go:39  registry.insecure opt-in
+   - llmisvc metrics / scheduler / backend     default skip-verify unless
+     (router_platform_networking_odh.go:353,   sidecar supports cert rotation
+      monitoring_odh.go:344, scheduler.go:1621)
+   - python storage ssl._create_unverified_context() when insecure
+   - python/kserve rest.py CERT_NONE when verify_ssl=false
+2. LLMISVC NetworkPolicy is allow-all by default; strict isolation opt-in.
+3. Model servers have no built-in auth; rely on gateway policy per service.
+4. kserve-module holds bind/escalate + CRD/webhook/SCC CRUD.
+5. llmisvc controller holds cluster-wide secrets and RBAC write; a
+   compromise is cluster-wide.
+6. LocalModelCache / LocalModelNode are cluster-scoped: node-cached models
+   are shared across namespaces.

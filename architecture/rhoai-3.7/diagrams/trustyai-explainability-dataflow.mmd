@@ -1,0 +1,44 @@
+sequenceDiagram
+    autonumber
+    participant MM as ModelMesh payload processor
+    participant KS as KServe InferenceService logger
+    participant User as User / ODH Dashboard
+    participant Route as OpenShift Route<br/>443/TCP reencrypt
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS
+    participant ITP as internal-tls-proxy<br/>4443/TCP HTTPS
+    participant App as trustyai-service (Java)<br/>8080/TCP HTTP
+    participant Store as Storage<br/>PVC / DB / MinIO / memory
+    participant Prom as Prometheus
+    participant Model as Local model server<br/>gRPC (ODH only)
+
+    Note over MM,Store: Flow 1 - ModelMesh inference payload ingestion
+    MM->>ITP: POST /consumer/kserve/v2<br/>443→4443 HTTPS service-CA TLS<br/>No auth (ignore-path)
+    ITP->>App: Forward to 8080 HTTP
+    Note right of MM: Legacy manifest: Service 80→8080 plain HTTP, no auth
+    App->>Store: Reconcile request+response, persist<br/>JDBC (optional TLS verify-ca) / file / S3
+    App-->>MM: 200 OK
+
+    Note over KS,Store: Flow 2 - KServe CloudEvent ingestion
+    KS->>ITP: POST / CloudEvents<br/>443→4443 HTTPS service-CA TLS<br/>No auth (ignore-path)
+    ITP->>App: Forward to 8080 HTTP
+    App->>App: gzip decode (≤100 MB cap)
+    App->>Store: Persist dataframe rows
+
+    Note over User,Prom: Flow 3 - Metric scheduling and publication
+    User->>Route: POST /metrics/group/fairness/spd/request<br/>HTTPS 443, Bearer token
+    Route->>KRP: Reencrypt HTTPS 8443<br/>service-CA TLS
+    KRP->>KRP: TokenReview + SubjectAccessReview
+    KRP->>App: HTTP 127.0.0.1 (loopback)<br/>Operator 3.7 template targets 8081, Java app listens on 8080
+    App-->>User: Request ID
+    loop Every service.metrics-schedule
+        App->>Store: Read batch (service.batch-size)
+        App->>App: Compute SPD/DIR/drift, update trustyai_* gauges
+    end
+    Prom->>App: GET /q/metrics 8080/TCP HTTP<br/>Bearer token file (not checked by app)
+    App-->>Prom: trustyai_spd, trustyai_dir, ...
+
+    Note over User,Model: Flow 4 - Explainer prediction (disabled in RHOAI profile)
+    User->>App: POST /explainers/local/{lime,shap,cf,tssaliency}<br/>via proxy
+    App->>Model: gRPC ModelInfer (KServe v2)<br/>plaintext usePlaintext(), no auth<br/>target must be dot-free local service name
+    Model-->>App: Predictions
+    App-->>User: Explanation

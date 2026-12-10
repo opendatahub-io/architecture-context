@@ -1,0 +1,51 @@
+sequenceDiagram
+    %% llm-d-router data flows (source: architecture/rhoai-3.7/llm-d-router.md, Data Flows 1-4)
+    participant Client as Client
+    participant Coord as Coordinator<br/>8080/TCP HTTPS
+    participant GW as Gateway Envoy/Istio<br/>443/TCP HTTPS
+    participant EPP as EPP ext_proc<br/>9002/TCP gRPC TLS 1.2+
+    participant Sidecar as pd-sidecar<br/>8000/TCP HTTPS
+    participant Prefill as Prefill worker<br/>pool port
+    participant Decoder as Local decoder<br/>8200/TCP localhost
+    participant MS as Model servers<br/>8000/TCP, ZMQ 5557/TCP
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Render as Render service<br/>EPP 8000/TCP, Coordinator 8080/TCP
+    participant Prom as Prometheus
+    participant Redis as Redis<br/>RESP
+
+    Note over EPP,Prom: Flow 3 - EPP state collection (continuous)
+    EPP->>K8s: Watch InferencePool, Pods, InferenceObjective, InferenceModelRewrite<br/>TLS 1.2+, ServiceAccount token
+    EPP->>MS: GET /metrics<br/>HTTP/HTTPS, verification skipped by default
+    MS-)EPP: KV-cache block events<br/>ZMQ 5557/TCP, no encryption, no auth
+    EPP->>Render: Tokenize<br/>HTTP/HTTPS, optional TLS / mTLS
+    Prom->>EPP: GET /metrics 9090/TCP<br/>Bearer token, TokenReview + SAR
+
+    Note over Client,MS: Flow 1 - Gateway-mode inference request
+    Client->>GW: POST /v1/chat/completions<br/>443/TCP HTTPS, Gateway-defined auth
+    GW->>EPP: ext_proc stream headers + body<br/>FULL_DUPLEX_STREAMED, optional mTLS<br/>Istio DR: SIMPLE, insecureSkipVerify
+    EPP->>EPP: Strip client routing headers,<br/>run filters/scorers/picker
+    EPP-->>GW: Header mutation: selected endpoint<br/>+ x-prefiller-host-port, x-encoder-hosts-ports
+    GW->>MS: Forward to selected pod 8000/TCP<br/>HTTP/HTTPS, no auth
+    MS-->>GW: Completion
+    GW-->>Client: Response (SSE or JSON)
+
+    Note over GW,Decoder: Flow 2 - Prefill/Decode disaggregation
+    GW->>Sidecar: Inference request 8000/TCP<br/>TLS 1.2+, no auth
+    Sidecar->>Prefill: Prefill from x-prefiller-host-port<br/>optional TLS, per-stage skip-verify<br/>optional SSRF allowlist (off by default)
+    Prefill-->>Decoder: KV transfer NIXL/Mooncake/MoRI-IO<br/>8998, 14579 connector-specific
+    Prefill-->>Sidecar: Prefill done
+    Sidecar->>Decoder: Decode 8200/TCP HTTP localhost
+    Decoder-->>Sidecar: Tokens
+    Sidecar-->>GW: Response
+
+    Note over Client,Redis: Flow 4 - Coordinator E/P/D pipeline
+    Client->>Coord: POST /v1/chat/completions<br/>8080/TCP TLS 1.2+, no auth
+    Coord->>Render: Render prompt 8080/TCP<br/>HTTP, no auth (default config)
+    Coord->>GW: Encode, prefill, decode calls 80/TCP HTTP<br/>HMAC x-llm-d-trusted-caller-auth
+    GW->>EPP: ext_proc (verifies HMAC, ±60s skew)
+    EPP-->>GW: Selected worker
+    GW-->>Coord: Stage results
+    opt Async mode
+        Coord->>Redis: Enqueue / fetch request<br/>URL credentials
+    end
+    Coord-->>Client: Response (SSE streaming supported)

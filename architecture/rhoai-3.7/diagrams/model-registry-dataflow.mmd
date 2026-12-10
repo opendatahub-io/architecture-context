@@ -1,0 +1,68 @@
+sequenceDiagram
+    %% Model Registry (RHOAI 3.7) - data flows
+    %% Source: architecture/rhoai-3.7/model-registry.md (## Data Flows)
+
+    participant Browser as Browser
+    participant BFF as odh-dashboard<br/>model-registry BFF
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS
+    participant Reg as model-registry proxy<br/>8080/TCP HTTP
+    participant RegDB as MySQL / PostgreSQL<br/>3306 / 5432
+    participant Cat as model-registry catalog<br/>8080/TCP HTTP
+    participant CatDB as Catalog PostgreSQL<br/>5432/TCP
+    participant Ext as huggingface.co / Git<br/>443/TCP HTTPS
+    participant Job as async-upload Job
+    participant Store as S3 / OCI / Sigstore<br/>443/TCP HTTPS
+    participant Ctrl as ISVC controller<br/>(upstream-only)
+
+    rect rgb(230, 240, 255)
+    Note over Browser,RegDB: Flow 1 - Register / query a model through the dashboard
+    Browser->>BFF: HTTPS 443 via Platform Gateway<br/>TLS 1.2+, OAuth / bearer token
+    BFF->>K8s: SubjectAccessReview + Service discovery<br/>(label component=model-registry)<br/>TLS 1.2+, SA / user token
+    K8s-->>BFF: Allowed + registry Service endpoints
+    BFF->>KRP: /api/model_registry/v1/*<br/>HTTPS 8443, user bearer token
+    KRP->>K8s: SubjectAccessReview (user on Service)
+    K8s-->>KRP: Allowed
+    KRP->>Reg: HTTP 8080 (in-pod, no TLS)<br/>already authorized
+    Reg->>RegDB: SQL (GORM EmbedMD)<br/>optional TLS 1.2+, password / client cert
+    RegDB-->>Reg: Rows
+    Reg-->>KRP: JSON
+    KRP-->>BFF: JSON
+    BFF-->>Browser: JSON
+    end
+
+    rect rgb(235, 255, 235)
+    Note over Cat,Ext: Flow 2 - Catalog source ingestion and browsing
+    Note over Cat: Init containers copy default catalog YAML<br/>and performance data to /shared-data
+    Cat->>CatDB: pglock acquire (catalog-leader)<br/>PostgreSQL 5432, PGUSER / PGPASSWORD
+    CatDB-->>Cat: Leader lock granted
+    Cat->>Ext: Fetch HF models / skill sources<br/>HTTPS 443, HF_API_KEY / git creds
+    Ext-->>Cat: Source metadata
+    Cat->>CatDB: Upsert catalog entities
+    BFF->>Cat: GET /api/model_catalog/v1alpha1/* (and mcp, agent, skill, serving_runtime)<br/>HTTP 8080, auth delegated (mesh-dependent)
+    Cat->>CatDB: Query
+    CatDB-->>Cat: Rows
+    Cat-->>BFF: JSON
+    end
+
+    rect rgb(255, 245, 225)
+    Note over BFF,Store: Flow 3 - Async model transfer Job
+    BFF->>K8s: Create Secret, ConfigMap, batch/v1 Job<br/>HTTPS 6443, user / SA token
+    K8s-->>Job: Schedule Job pod
+    Job->>Store: Download source model (S3 / OCI / URI)<br/>HTTPS 443, AWS keys / registry creds
+    Job->>Store: Optional Sigstore signing (TUF, Fulcio, Rekor)<br/>HTTPS 443, OIDC identity token
+    Job->>Store: Push ModelCar (olot + skopeo) or upload to S3<br/>HTTPS 443, TLS verify on by default
+    Job->>KRP: Register model version + artifact (Python client)<br/>HTTPS 443, user bearer token, custom CA supported
+    KRP->>Reg: HTTP 8080 (in-pod)
+    Reg->>RegDB: Insert records
+    Reg-->>Job: 201 Created
+    end
+
+    rect rgb(240, 240, 240)
+    Note over K8s,Ctrl: Flow 4 - KServe InferenceService sync (optional, upstream-only)
+    Ctrl->>K8s: Watch InferenceService, get Services<br/>HTTPS 6443, SA token
+    Ctrl->>KRP: Write InferenceService / ServingEnvironment<br/>HTTPS 443 (annotation) or HTTP 8080 fallback<br/>SA bearer token (SKIP_TLS_VERIFY opt-in)
+    KRP->>Reg: HTTP 8080
+    Reg-->>Ctrl: Record IDs
+    Ctrl->>K8s: Update ISVC labels and finalizer<br/>HTTPS 6443
+    end

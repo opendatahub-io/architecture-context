@@ -1,0 +1,140 @@
+graph TD
+    subgraph AuthN["Authentication Mechanisms"]
+        ExtAuthz["Gateway ext_authz<br/>kube-auth-proxy<br/>OpenShift OAuth / OIDC"]
+        Kuadrant["Kuadrant AuthPolicy<br/>Authorino TokenReview / SAR<br/>API keys"]
+        KRPAuth["kube-rbac-proxy<br/>TokenReview + SAR sidecar"]
+        InProc["In-process TokenReview + SAR<br/>data-connect-hub Flight, eval-hub,<br/>batch-gateway deferred, mcp-lifecycle"]
+        Headers["Trusted identity headers<br/>X-MaaS-*, x-maas-user/groups,<br/>X-Gateway-Token"]
+        APIKeys["API keys sk-oai-*<br/>unsalted SHA-256 hash"]
+        SATok["ServiceAccount bearer tokens<br/>controllers, grid model client"]
+        NoAuth["No authentication observed<br/>llm-d-planner Routes, IPP 9004,<br/>llm-d fairness headers"]
+    end
+
+    subgraph Enforce["Enforcement Points"]
+        DSG["data-science-gateway<br/>fail-closed"]
+        MaaSGW["maas-default-gateway<br/>gateway-default-deny"]
+        InfGW["openshift-ai-inference<br/>anonymous if enable-auth=false"]
+        Backends["Backends<br/>dashboard BFFs, DSP, model registry,<br/>TrustyAI, Feast, data-connect-hub"]
+    end
+
+    subgraph Identities["Key Controller Identities"]
+        SA_RHODS["rhods-operator<br/>redhat-ods-operator"]
+        SA_AGO["ai-gateway-operator<br/>redhat-ai-gateway-infra"]
+        SA_Dash["dashboard-operator<br/>redhat-ods-applications"]
+        SA_MaaS["maas-controller<br/>redhat-ods-applications"]
+        SA_TA["OTel TargetAllocator<br/>redhat-ods-monitoring"]
+        SA_OMC["odh-model-controller<br/>redhat-ods-applications"]
+    end
+
+    subgraph Roles["Broad RBAC (Top Privileged)"]
+        R_RHODS["rhods-operator-role<br/>very broad: all module operators,<br/>monitoring, gateway, RBAC"]
+        R_AGO["ai-gateway-operator role<br/>approx. 77 rules"]
+        R_Dash["dashboard-operator role<br/>approx. 65 rules"]
+        R_MaaS["maas-controller-role<br/>ClusterRoles/Bindings, EnvoyFilters,<br/>Kuadrant policies cluster-wide"]
+        R_TA["TargetAllocator<br/>Secret read in every namespace"]
+    end
+
+    subgraph Secrets["Sensitive Credentials"]
+        S_Cookie["_oauth2_proxy session cookies<br/>per gateway"]
+        S_Keys["MaaS API key hashes<br/>rhai-db PostgreSQL"]
+        S_Prov["External provider API keys<br/>injected by Praxis ext_proc"]
+        S_UserTok["Persisted user tokens<br/>batch-gateway deferred SAR"]
+        S_GWTok["Shared X-Gateway-Token<br/>batch-internal-gateway"]
+        S_GridTok["grid-model-client-token<br/>SA token"]
+    end
+
+    subgraph TLS["TLS Configuration"]
+        TLS_SCA["OpenShift service-CA<br/>webhooks 9443, metrics 8443,<br/>Route reencrypt, gateway backends<br/>13 dependents"]
+        TLS_CM["cert-manager<br/>Kueue metrics, OTel TargetAllocator mTLS<br/>5 dependents"]
+        TLS_DR["DestinationRule TLS origination<br/>insecureSkipVerify: true<br/>DSG, MaaS, llm-d EPP, LLMISVC"]
+        TLS_OTLP["MaaS OTLP export 4317<br/>plaintext"]
+        TLS_PG["PostgreSQL<br/>sslmode not enforced"]
+    end
+
+    subgraph Container["Container Security Patterns"]
+        CS1["Non-root / restricted SCC<br/>prose across platform"]
+        CS2["UBI 10 migration<br/>ubi10/ubi-minimal:10.2, *-rhel10<br/>PQC default"]
+        CS3["Digest-pinned bases<br/>RELATED_IMAGE_* digests"]
+        CS4["GOEXPERIMENT=strictfipsruntime<br/>CGO OpenSSL"]
+        CS5["FIPS gaps<br/>Praxis rustls/ring, praxis-ai,<br/>upstream llm-d-router CGO=0<br/>CSV fips-compliant false"]
+        CS6["Hermetic Konflux builds<br/>rhods-operator, data-connect-hub, eval-hub"]
+    end
+
+    subgraph Webhooks["Admission Webhooks - all failurePolicy Fail"]
+        WH1["Pod mutators<br/>kueue, odh-model-controller,<br/>kserve, spark-operator"]
+        WH2["ISVC / LLMISVC layering<br/>kserve + odh-model-controller"]
+        WH3["rhods-operator monitors webhook<br/>no selectors, cluster-wide"]
+    end
+
+    subgraph Mesh["Service Mesh Policies"]
+        PA["PeerAuthentication<br/>NONE platform-wide<br/>mTLS: MIXED"]
+        EF1["EnvoyFilter data-science-authn-filter<br/>ext_authz, no failure_mode_allow"]
+        EF2["Praxis payload-processing EnvoyFilter<br/>failure_mode_allow false"]
+        EF3["Legacy IPP EnvoyFilter<br/>pre-stage failure_mode_allow true"]
+        NP["NetworkPolicy permissive/off<br/>LLMISVC w/o strict flag, mcp-lifecycle,<br/>dashboard, batch-gateway"]
+    end
+
+    %% Auth to enforcement
+    ExtAuthz -->|enforced at| DSG
+    Kuadrant -->|enforced at| MaaSGW
+    Kuadrant -->|enforced at| InfGW
+    KRPAuth -->|protects| Backends
+    APIKeys -->|validated by| Kuadrant
+    Headers -->|injected by| Kuadrant
+    EF1 -->|implements| ExtAuthz
+    EF2 -->|on| MaaSGW
+    EF3 -->|on| MaaSGW
+    SA_OMC -->|generates AuthPolicy| InfGW
+
+    %% RBAC bindings
+    SA_RHODS -->|bound to| R_RHODS
+    SA_AGO -->|bound to| R_AGO
+    SA_Dash -->|bound to| R_Dash
+    SA_MaaS -->|bound to| R_MaaS
+    SA_TA -->|bound to| R_TA
+
+    %% Secrets usage
+    DSG -->|uses| S_Cookie
+    APIKeys -->|stored as| S_Keys
+    MaaSGW -->|injects| S_Prov
+    InProc -->|batch uses| S_UserTok
+    Headers -->|batch uses| S_GWTok
+    SATok -->|grid uses| S_GridTok
+
+    %% TLS
+    TLS_SCA -->|certs for| Backends
+    TLS_DR -->|weakens| TLS_SCA
+    PA -.->|absent, relies on| TLS_DR
+    WH1 -->|served with| TLS_SCA
+
+    %% Styling
+    style R_RHODS fill:#ff6b6b,stroke:#333
+    style R_AGO fill:#ff6b6b,stroke:#333
+    style R_Dash fill:#ff6b6b,stroke:#333
+    style R_MaaS fill:#ff6b6b,stroke:#333
+    style R_TA fill:#ff6b6b,stroke:#333
+    style NoAuth fill:#ff6b6b,stroke:#333
+    style S_Keys fill:#ffd93d,stroke:#333
+    style S_Prov fill:#ffd93d,stroke:#333
+    style S_UserTok fill:#ffd93d,stroke:#333
+    style S_GWTok fill:#ffd93d,stroke:#333
+    style S_GridTok fill:#ffd93d,stroke:#333
+    style S_Cookie fill:#ffd93d,stroke:#333
+    style DSG fill:#6bcf7f,stroke:#333
+    style EF1 fill:#6bcf7f,stroke:#333
+    style EF2 fill:#6bcf7f,stroke:#333
+    style EF3 fill:#f5a623,stroke:#333
+    style PA fill:#f5a623,stroke:#333
+    style NP fill:#f5a623,stroke:#333
+    style WH3 fill:#f5a623,stroke:#333
+    style TLS_SCA fill:#dae8fc,stroke:#333
+    style TLS_CM fill:#dae8fc,stroke:#333
+    style TLS_DR fill:#dae8fc,stroke:#b85450,stroke-width:2px
+    style TLS_OTLP fill:#dae8fc,stroke:#b85450,stroke-width:2px
+    style TLS_PG fill:#dae8fc,stroke:#b85450,stroke-width:2px
+    style CS1 fill:#d5e8d4,stroke:#333
+    style CS2 fill:#d5e8d4,stroke:#333
+    style CS3 fill:#d5e8d4,stroke:#333
+    style CS4 fill:#d5e8d4,stroke:#333
+    style CS5 fill:#d5e8d4,stroke:#b85450,stroke-width:2px
+    style CS6 fill:#d5e8d4,stroke:#333

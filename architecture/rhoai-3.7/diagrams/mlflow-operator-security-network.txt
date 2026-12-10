@@ -1,0 +1,155 @@
+mlflow-operator (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/mlflow-operator.md (commit 2305061, MLflow v3.17.0)
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                       │
+│                                                                             │
+│  [MLflow client / SDK / ODH Dashboard user]                                 │
+│         │                                                                   │
+│         │ Port: 443/TCP                                                     │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS (terminated at gateway)                           │
+│         │ Auth: Bearer token (OpenShift user / ServiceAccount)              │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS - namespace openshift-ingress                                      │
+│                                                                             │
+│  [data-science-gateway] (Gateway API, platform-owned)                       │
+│  - HTTPRoute mlflow: PathPrefix /mlflow (URL rewrite for suffixed names)    │
+│  - HTTPRoute mlflow-artifacts (optional): /mlflow-artifacts + rewrites of   │
+│    legacy /mlflow/api/2.0/mlflow-artifacts, /mlflow/ajax-api/2.0/...,       │
+│    artifact UI handlers, /mlflow/.../logged-models/                         │
+│  - Gateway authN: platform config, NOT set by this repository               │
+│  - Re-encrypt to backend: depends on platform gateway config                │
+│         │                                                                   │
+│         │ Port: 8443/TCP                                                    │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS (uvicorn, service-ca cert mlflow-tls)             │
+│         │ Auth: Bearer token forwarded                                      │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - namespace redhat-ods-applications                       │
+│                                                                             │
+│  [MLflow tracking server]  Service: mlflow (ClusterIP 8443/TCP)             │
+│  - ServiceAccount: mlflow-sa                                                │
+│  - Flags: --app-name=kubernetes-auth --enable-workspaces                    │
+│           --workspace-store-uri=kubernetes://                               │
+│  - MLFLOW_K8S_AUTH_AUTHORIZATION_MODE=self_subject_access_review            │
+│  - NetworkPolicy ingress: 8443 from ALL namespaces (namespaceSelector: {})  │
+│    -> network position gives no protection; token check carries all of it  │
+│                                                                             │
+│  [MLflow artifacts server] (optional) Service: mlflow-artifacts 8443/TCP    │
+│  - TLS: service-ca mlflow-artifacts-tls; allowedHosts default "*"           │
+│                                                                             │
+│  [Migration Job] [GC / trace-archival / trace-rollups CronJobs]             │
+│  - concurrencyPolicy: Forbid; GC: mlflow gc --all-workspaces                │
+│  - GC -> mlflow-artifacts 8443/TCP HTTPS, MLFLOW_TRACKING_INSECURE_TLS=false│
+│    Auth: MLFLOW_TRACKING_AUTH=kubernetes (SA token)                         │
+│                                                                             │
+│  [mlflow-operator controller-manager]                                       │
+│  - ServiceAccount: mlflow-operator-controller-manager                       │
+│  - :8081/TCP HTTP  /healthz, /readyz  (no auth, kubelet probes)             │
+│  - :8443/TCP HTTPS /metrics  Service mlflow-operator-controller-manager-    │
+│      metrics-service; TLS from cluster APIServer TLS profile (Intermediate  │
+│      fallback); cert controller-manager-metrics-tls (service-ca)            │
+│      Auth: Bearer -> TokenReview + SubjectAccessReview (get /metrics)       │
+│      NetworkPolicy: ingress only from monitoring namespaces on 8443         │
+│  - Non-root 1001, read-only rootfs, drop ALL caps, seccomp RuntimeDefault   │
+│                                                                             │
+│  [Prometheus] (monitoring namespaces)                                       │
+│  - -> operator metrics 8443/TCP HTTPS, CA: openshift-service-ca.crt         │
+│  - -> mlflow /metrics 8443/TCP HTTPS, service-ca CA + explicit serverName   │
+│       (insecureSkipVerify: true on non-OpenShift clusters)                  │
+│         │                                                                   │
+│         │ Port: 6443/TCP                                                    │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS 1.2+                                              │
+│         │ Auth: operator SA token / MLflow pod SA token / caller token(SSAR)│
+│         ▼                                                                   │
+│  [Kubernetes API server]                                                    │
+│  - Operator: reconciliation, discovery, TLS profile read                    │
+│  - MLflow: namespace (workspace) listing, MLflowConfig, SSAR per request    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress restricted by PORT only, not destination)        │
+│                                                                             │
+│  [PostgreSQL / MySQL]  5432/TCP, 3306/TCP                                   │
+│  - TLS when CA bundle configured (PGSSLMODE=verify-full, MLFLOW_MYSQL_CA)   │
+│  - Auth: DB credentials from user Secret (backendStoreUriFrom etc.)         │
+│  - Default when unset: SQLite on PVC (local)                                │
+│                                                                             │
+│  [Object storage]  443/TCP (S3/GCS/Azure), 9000 (MinIO), 8333/8334 (SeaweedFS)
+│  - TLS for cloud endpoints; endpoint-dependent otherwise                    │
+│  - Auth: cloud creds via env / IRSA annotations / mlflow-artifact-connection│
+│                                                                             │
+│  Operand egress allowed ports: DNS, 443, 6443, 8443, 5432, 3306,            │
+│  9000, 8333, 8334 (overridable via spec.networkPolicyEgressRules /          │
+│  networkPolicyAdditionalEgressRules)                                        │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: mlflow-operator-manager-role (bound to SA mlflow-operator-controller-manager)
+  - core: namespaces (get, list, watch); secrets resourceNames=[mlflow-artifact-connection] (get, list, watch)
+  - mlflow.opendatahub.io: mlflows (full CRUD + watch), mlflows/status, mlflows/finalizers
+  - components.platform.opendatahub.io: mlflowoperators (get, list, patch, update, watch), /status, /finalizers
+  - gateway.networking.k8s.io: httproutes (full CRUD + watch)
+  - console.openshift.io: consolelinks (full CRUD + watch)
+  - monitoring.coreos.com: servicemonitors (full CRUD + watch)
+  - mlflow.kubeflow.org: mlflowconfigs (get, list, watch); experiments (get, list, update)
+  - rbac.authorization.k8s.io:
+      clusterroles/clusterrolebindings resourceNames=[mlflow, mlflow-gc] (get/list/watch/patch/update/delete)
+      clusterroles/clusterrolebindings/rolebindings (create)
+      clusterroles resourceNames=[mlflow-operator-mlflow-edit, mlflow-operator-mlflow-view] (bind)
+      rolebindings resourceNames=[odh-group-mlflow-edit, odh-group-mlflow-view] (delete/get/list/patch/update/watch)
+  - services.platform.opendatahub.io: auths resourceNames=[auth] (get, list, watch)
+- Role: mlflow-operator-manager-role (redhat-ods-applications)
+  - configmaps, PVCs, secrets, serviceaccounts, services, deployments, jobs, cronjobs,
+    networkpolicies, servicemonitors (full CRUD + watch); pods (get, list, watch)
+- Role: mlflow-operator-leader-election-role - configmaps, leases (CRUD); events (create, patch)
+- ClusterRole: mlflow-operator-metrics-auth-role - tokenreviews, subjectaccessreviews (create)
+- ClusterRole: mlflow-operator-openshift-tls-profile-reader - config.openshift.io apiservers (get, list, watch)
+- ClusterRole: mlflow-operator-metrics-reader - nonResourceURL /metrics (get)
+- ClusterRole: mlflow (operand, bound to mlflow-sa)
+  - namespaces (get, list, watch); secrets mlflow-artifact-connection (get, list, watch); mlflowconfigs (get, list, watch)
+- ClusterRole: mlflow-gc (operand, optional) - namespaces, mlflowconfigs (list, watch); experiments (get, list, update)
+- Aggregate ClusterRoles (SSAR targets on mlflow.kubeflow.org virtual resources):
+  - mlflow-operator-mlflow-view: read mlflows, mlflowconfigs, experiments, datasets, registeredmodels, gateway*, mcpservers, skills
+  - mlflow-operator-mlflow-edit: write the above + gatewaysecrets, */use subresources, mlflowconfigs write
+  - mlflow-operator-mlflow-integration: create/get/list/update datasets, experiments, registeredmodels; gatewayendpoints/use
+- Runtime RoleBindings (NamespaceRBACReconciler, namespaces labelled opendatahub.io/global-mlflow-workspace):
+  - odh-group-mlflow-view -> mlflow-operator-mlflow-view for Auth spec.allowedGroups
+  - odh-group-mlflow-edit -> mlflow-operator-mlflow-edit for Auth spec.adminGroups
+
+Authentication & Authorization:
+- :8081 /healthz, /readyz - none (kubelet probes)
+- :8443 /metrics (operator) - TokenReview + SAR via controller-runtime filter (only when --metrics-secure=true, default)
+- MLflow /mlflow/*, /mlflow-artifacts/* - Bearer token -> kubernetes-auth plugin -> SelfSubjectAccessReview,
+  workspace (namespace)-scoped RBAC on mlflow.kubeflow.org virtual resources
+- Gateway entry - platform gateway auth (out of scope of this component)
+- MLflow CR admission - CRD CEL (name must be 'mlflow', storage/artifact rules) + VAP (Warn only, failurePolicy Ignore)
+
+Service Mesh Configuration:
+- None. No sidecar / PeerAuthentication. TLS is terminated inside the MLflow pod (uvicorn)
+  rather than by a kube-rbac-proxy or mesh sidecar.
+
+Secrets:
+- controller-manager-metrics-tls (kubernetes.io/tls) - operator metrics cert, OpenShift service-ca, auto-rotated
+- mlflow-tls (kubernetes.io/tls) - tracking server TLS, service-ca via operator annotation (manual on vanilla K8s), auto-rotated on OpenShift
+- mlflow-artifacts-tls (kubernetes.io/tls) - artifact server TLS, service-ca, auto-rotated on OpenShift
+- User DB credential Secrets (backendStoreUriFrom, registryStoreUriFrom, readReplicaBackendStoreUriFrom) (Opaque)
+  - user-provided, no rotation; operator watches Secrets and triggers rollout on change
+- mlflow-artifact-connection (Opaque, per namespace) - per-workspace artifact storage creds, user-provided
+- envFrom / env-referenced Secrets (Opaque) - cloud storage credentials, user-provided
+
+TLS / Crypto:
+- Operator metrics: Go crypto/tls, min version + ciphers from OpenShift APIServer TLS profile,
+  Intermediate fallback, restart on profile change; FIPS build (CGO + strictfipsruntime), UBI 10 OpenSSL
+- MLflow operand (Python/uvicorn) TLS ciphers are NOT tied to the cluster TLS profile by this repo
+
+Known Risks / Observations:
+- Operand NetworkPolicy allows 8443 ingress from every namespace; security depends fully on SSAR token check
+- Operand egress restricted by port only, not by destination
+- Operand ServiceMonitor uses insecureSkipVerify: true on non-OpenShift clusters
+- Artifact server allowedHosts defaults to "*"
+- All tenants share one backend DB; isolation is application-level (MLflow workspace filtering + SSAR)
+- MLflow SA can read mlflow-artifact-connection Secret in every namespace and list all namespaces
+- --metrics-secure=false disables the metrics authn/authz filter (all shipped overlays keep secure default)

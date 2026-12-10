@@ -1,0 +1,33 @@
+sequenceDiagram
+    participant VLLM as vLLM Pod<br/>file KV offload
+    participant PVC as Cache PVC / local SSD<br/>filesystem, POSIX
+    participant Act as Activator<br/>statfs every 0.5 s
+    participant Crawl as Crawler workers<br/>x N, hex-bucket modulo
+    participant Q as fileQueue<br/>in-process channel
+    participant Del as Deleter<br/>UID 65532
+    participant Clean as Folder cleaner
+    participant Pub as ZMQ PUB<br/>5570/TCP, no TLS, no auth
+    participant Sub as KV-cache indexer / router<br/>ZMQ SUB (inferred)
+
+    Note over VLLM,Clean: Flow 1 - Threshold-driven eviction
+    VLLM->>PVC: Write model_rRANK/hex/block/*.bin<br/>POSIX, encryption per storage backend
+    loop every LOGGER_INTERVAL_SECONDS
+        Act->>PVC: statfs() usage %
+    end
+    Crawl->>PVC: readdir + stat atime
+    Crawl->>Q: Queue cold paths (atime older than 60 min)<br/>keep only 1000 queued while idle
+    Note over Act: usage >= 85% sets deletionActive=true
+    Act-->>Del: deletionActive = true
+    loop until usage <= 70%
+        Q->>Del: Batch of up to 100 paths
+        Del->>PVC: Re-check atime, then os.Remove (unlink)
+    end
+    Note over Act: usage <= 70% sets deletionActive=false
+    Clean->>PVC: rmdir empty bucket dirs after 120 s TTL
+
+    Note over Del,Sub: Flow 2 - Storage-event publishing (optional, STORAGE_EVENTS_ENDPOINT set)
+    Sub->>Pub: Connect and SUBSCRIBE<br/>Pod IP or events Service, 5570/TCP ZMTP
+    Del->>PVC: Read model/config.json model_name (cached, 3 retries)
+    Del->>Pub: BlockRemoved hashes after successful unlink
+    Pub-->>Sub: [topic kv@SHARED_STORAGE@model, uint64 seq, msgpack payload]<br/>plaintext, best-effort, at-most-once
+    Note over Pub,Sub: Dropped when no subscriber or HWM 100000 reached.<br/>Publishing stops for the process lifetime if model_name cannot be read.

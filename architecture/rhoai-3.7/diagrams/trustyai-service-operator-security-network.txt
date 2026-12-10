@@ -1,0 +1,186 @@
+TrustyAI Service Operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/trustyai-service-operator.md (commit 4c2588f, rhoai-3.7 branch)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User / ODH Dashboard / API Client]                                         │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (router)                                           │
+│         │ Auth: Bearer Token                                                 │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                  │
+│                                                                              │
+│  Routes (all host: cluster-generated, 443/TCP):                              │
+│  - {tas-name}            reencrypt → {tas-name}-tls:443 → 8443               │
+│  - {evalhub-name}        reencrypt → {evalhub-name}:8443                     │
+│  - {evalhub-name}-mcp    reencrypt → {evalhub-name}-mcp:8443 (optional)      │
+│  - {nemo-name} (auth)    reencrypt → {nemo-name}:443 → 8443                  │
+│  - {nemo-name} (no auth) EDGE      → {nemo-name}:80 → 8000  (!) NO AUTH      │
+│         │                                                                    │
+│         │ Port: 8443/TCP                                                     │
+│         │ Protocol: HTTPS (re-encrypt)                                       │
+│         │ Encryption: TLS, service-ca cert, cluster TLS profile              │
+│         │   (NeMo: TLS 1.2, hardcoded ciphers incl. TLS_RSA_WITH_AES_*_GCM)  │
+│         │ Auth: Bearer → kube-rbac-proxy TokenReview + SubjectAccessReview   │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  WORKLOAD NAMESPACES (per-CR instances, per-workload NetworkPolicies)        │
+│                                                                              │
+│  [TrustyAIService pod]                                                       │
+│  - kube-rbac-proxy     8443/TCP HTTPS  SAR: get services/{name}              │
+│  - internal-tls-proxy  4443/TCP HTTPS  service-ca; ignore-paths:             │
+│                        /, /consumer/kserve/v2, /q/health/*  (!) NO AUTH      │
+│  - trustyai-service    8080/TCP HTTP   via Service {tas-name}:80 (!) NO AUTH │
+│  - kube-rbac-proxy health 9443/TCP HTTPS /healthz                            │
+│  - NetworkPolicy: 4443/8080 limited to KServe/ModelMesh peers + Prometheus   │
+│         ▲                                                                    │
+│         │ [KServe Raw / ModelMesh]  443→4443/TCP HTTPS (service-ca), no auth │
+│         │ [KServe Serverless]       80→8080/TCP HTTP plaintext, no auth      │
+│         │ [Istio, Raw KServe]       DR/VS 80→443 TLS SIMPLE (mesh-internal)  │
+│         │                                                                    │
+│         │ Egress: JDBC → PostgreSQL/MySQL, TLS verify-ca if {name}-db-ca     │
+│                                                                              │
+│  [EvalHub pod]                                                               │
+│  - kube-rbac-proxy     8443/TCP HTTPS  auth.yaml SAR rules                   │
+│                        (ConfigMap subPath mount → changes need pod restart)  │
+│  - eval-hub app        8444/TCP HTTP   loopback from proxy                   │
+│  - metrics             8081/TCP HTTP   0.0.0.0 (!) NO AUTH, NetworkPolicy    │
+│  - MCP (optional)      8443/TCP HTTPS  Bearer (kube-rbac-proxy)              │
+│  - SA: {evalhub-name}-service (auth-reviewer CRB)                            │
+│         │                                                                    │
+│         │ Egress:                                                            │
+│         │ - Kubernetes API 6443/TCP HTTPS, job SA token (Jobs in tenants)    │
+│         │ - MLflow 443/TCP HTTPS, merged CA, projected SA token (3600s)      │
+│         │ - PostgreSQL 5432/TCP pgx, db-url secret (or SQLite)               │
+│         ▼                                                                    │
+│  [Tenant namespaces] label evalhub.trustyai.opendatahub.io/tenant            │
+│  - EvalHub job pods → {evalhub-name}:8443 HTTPS service-ca, SA token         │
+│  - Job SA, RoleBindings to evalhub-* ClusterRoles, service-CA ConfigMap,     │
+│    evalhub-discovery ConfigMap                                               │
+│                                                                              │
+│  [LMEvalJob pod]                                                             │
+│  - lm-eval supervised by lmes-driver; driver API on 127.0.0.1 only           │
+│  - Per-job NetworkPolicy; CA bundle ConfigMap                                │
+│  - Egress: model endpoints 443/TCP HTTPS (merged CA), optional token         │
+│  - Hugging Face Hub: disabled in RHOAI (lmes-allow-online=false)             │
+│  - Remote code execution: disabled in RHOAI (lmes-allow-code-execution=false)│
+│                                                                              │
+│  [NemoGuardrails pod]                                                        │
+│  - auth (annotation security.opendatahub.io/enable-auth):                    │
+│    kube-rbac-proxy 8443/TCP (Service 443) SAR get services/{name}            │
+│    admin proxy     8444/TCP (Service 444) SAR create nemoguardrails/{name}   │
+│    TLS 1.2 min, hardcoded ciphers (non-PFS RSA kex), ignores cluster profile │
+│  - no auth: Service 80→8000 HTTP plaintext (!) NO AUTH                       │
+│  - Egress: LLM endpoints 443/TCP HTTPS (aggregated CA bundle)                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE - Namespace: redhat-ods-applications                          │
+│                                                                              │
+│  [trustyai-operator-module]                                                  │
+│  - SA: trustyai-operator-module-controller-manager                           │
+│  - metrics 8443/TCP HTTPS (SecureServing) (!) NO authn/authz filter          │
+│  - health 8081/TCP HTTP                                                      │
+│  - Applies bundled /opt/manifests-template (rhoai overlay)                   │
+│         │ 6443/TCP HTTPS, SA token                                           │
+│         ▼                                                                    │
+│  [trustyai-service-operator-controller-manager]                              │
+│  - SA: trustyai-service-operator-controller-manager                          │
+│  - metrics  8443/TCP HTTPS  Bearer TokenReview + SAR (get /metrics)          │
+│             Service: ...-controller-manager-metrics-service 8443             │
+│  - webhook  9443/TCP HTTPS  /convert, service-ca cert                        │
+│             Service: trustyai-service-operator-webhook-service 443→9443      │
+│  - health   8081/TCP HTTP   /healthz, /readyz                                │
+│  - TLS: cluster APIServer tlsSecurityProfile (fallback Intermediate),        │
+│         ProfileWatcher restarts manager on change                            │
+│  - Ingress NetworkPolicy: listed ports; Egress NetworkPolicy: ALLOW-ALL      │
+│    (ODH-ADR-Operator-0016; tightening tracked as HPSTRAT-278)                │
+│         │                                                                    │
+│         │ Egress:                                                            │
+│         │ - Kubernetes API 6443/TCP HTTPS, SA token                          │
+│         │ - EvalHub instances 8443/TCP HTTPS, TLS 1.2+, service CA, SA bearer│
+│         │ - OTel collector 4317/4318 TCP gRPC/HTTP (if configured)           │
+│         ▼                                                                    │
+│  [Kubernetes API Server 6443/TCP]                                            │
+│  - Calls webhook /convert (EvalHub, TrustyAIService v1alpha1↔v1)             │
+│  - Proxies pods/exec from LMES controller into LMEvalJob pods                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING                                                                  │
+│  [Prometheus / UWM] ServiceMonitors:                                         │
+│  - operator 8443/TCP HTTPS Bearer                                            │
+│  - TAS      8080/TCP HTTP /q/metrics (NetworkPolicy)                         │
+│  - EvalHub  8081/TCP HTTP no auth (NetworkPolicy)                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: trustyai-operator-module-manager-role  (cluster-admin-equivalent for TrustyAI manifests)
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings
+    → create, delete, get, list, patch, update, watch, bind
+  - apiextensions.k8s.io: customresourcedefinitions → full CRUD
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations → full CRUD
+  - core: secrets, pods/exec, configmaps, services, serviceaccounts → full CRUD
+  - components.platform.opendatahub.io: trustyais (+status, finalizers)
+- ClusterRoles bound to trustyai-service-operator-controller-manager (one SA for all controllers):
+  - tas-manager-role: trustyaiservices; core incl. secrets, pods, PVs/PVCs; deployments,
+    networkpolicies, routes, servicemonitors; serving.kserve.io inferenceservices (update/patch/delete);
+    clusterrolebindings, roles, rolebindings; Istio destinationrules, virtualservices
+  - lmes-manager-role: lmevaljobs; pods, pods/exec, configmaps, PVs/PVCs CRUD; secrets get/list/watch;
+    networkpolicies
+  - evalhub-manager-role: evalhubs (+proxy, evaluations, collections, providers); services, configmaps,
+    serviceaccounts, namespaces, pods, pods/log, deployments, jobs; clusterrolebindings/roles/rolebindings;
+    bind on clusterroles restricted by resourceNames to 9 evalhub-* roles; kueue workloads,
+    mlflow experiments, hardwareprofiles; networkpolicies, routes, servicemonitors
+  - nemo-guardrails-manager-role: nemoguardrails; configmaps, services, secrets, serviceaccounts,
+    deployments, routes, networkpolicies; namespaces get; clusterrolebindings
+  - proxy-role / metrics-auth / system:auth-delegator: tokenreviews, subjectaccessreviews create
+  - tls-profile-reader: config.openshift.io apiservers get/list/watch
+  - leader-election-role (Role, redhat-ods-applications): leases
+- Per-instance bindings:
+  - {name}-{namespace}-proxy-rolebinding → proxy-role → SA {tas-name}-proxy
+  - {name}-{namespace}-auth-reviewer-crb → evalhub-auth-reviewer-role → SA {evalhub-name}-service
+  - EvalHub tenant RoleBindings → evalhub-* ClusterRoles (job SA / {evalhub-name}-service)
+  - evalhub-model-secret: secrets get, list, create, update, delete in tenant namespaces
+- (!) trustyai-service-operator-default-lmeval-user-rolebinding: ClusterRoleBinding of
+  lmeval-user-role (lmevaljobs CRUD) to Group system:authenticated
+
+Service Mesh Configuration:
+- No PeerAuthentication / AuthorizationPolicy created by the operator
+- TAS with Raw KServe + Istio: DestinationRule (TLS SIMPLE) and VirtualService (80→443)
+
+Secrets:
+- webhook-server-cert (kubernetes.io/tls) - conversion webhook cert, service-ca, auto-rotate
+- trustyai-service-operator-metrics-tls (kubernetes.io/tls) - operator metrics cert, service-ca, auto-rotate
+- {tas-name}-tls (kubernetes.io/tls) - TAS kube-rbac-proxy cert, service-ca, auto-rotate
+- {tas-name}-internal (kubernetes.io/tls) - TAS internal-tls-proxy cert, service-ca, auto-rotate
+- {tas-name}-db-ca (Opaque) - DB CA for TLS verify-ca, user-provided, no rotation
+- TAS DB credentials (Opaque) - kind/host/port/user/password, user-provided
+- {evalhub-name}-tls (kubernetes.io/tls) - EvalHub proxy cert, service-ca, auto-rotate
+- EvalHub DB secret, key db-url (Opaque) - PostgreSQL URL, user-provided
+- EvalHub model secrets (Opaque) - model endpoint credentials in tenant namespaces
+- {nemo-name} TLS (kubernetes.io/tls) - NeMo kube-rbac-proxy cert, service-ca, auto-rotate
+
+Unauthenticated Endpoints (by design):
+- Operator /healthz, /readyz             8081/TCP HTTP
+- Module /metrics                        8443/TCP HTTPS (TLS only, no authn filter)
+- TAS /consumer/kserve/v2, /, health     4443/TCP HTTPS (ignore-paths)
+- TAS internal                           80→8080/TCP HTTP (NetworkPolicy only)
+- EvalHub /metrics                       8081/TCP HTTP (NetworkPolicy only)
+- NeMo without enable-auth annotation    80→8000/TCP HTTP; edge Route if exposeRoute
+- LMES driver status/shutdown            127.0.0.1 only (pod-local)
+
+Security Observations:
+1. LMEvalJob create granted cluster-wide to system:authenticated.
+2. Operator egress NetworkPolicy is allow-all (HPSTRAT-278).
+3. LMES needs cluster-wide pods/exec to read job progress.
+4. Module operator metrics have no authn/authz filter.
+5. NeMo kube-rbac-proxy hardcodes TLS 1.2 + TLS_RSA_WITH_AES_*_GCM (no forward secrecy), ignoring
+   the cluster TLS profile.
+6. Disabling a controller with --enable-services does not reduce RBAC; all ClusterRoleBindings
+   come from kustomize components.
+
+FIPS / Build:
+- Konflux images (operator, driver, module): CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime,
+  UBI10 go-toolset 1.26.10, ubi-minimal 10.2 (digest-pinned), hermetic gomod prefetch
+- Dockerfile.lmes-job: non-hermetic, not built by this branch's Tekton pipelines

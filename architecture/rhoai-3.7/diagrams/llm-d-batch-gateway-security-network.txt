@@ -1,0 +1,137 @@
+llm-d-batch-gateway — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-batch-gateway.md (commit 131346b)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Batch API Client]  (OpenAI SDK: /v1/files, /v1/batches)                    │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (Gateway listener)                                 │
+│         │ Auth: Bearer token / API key / OpenShift user token                │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform Gateway, Gateway API)                                     │
+│                                                                              │
+│  [Platform Gateway, parentRef llm-d-inference-gateway]                       │
+│  - HTTPRoute PathPrefix /v1/batches, /v1/files (opt-in httpRoute.enabled)    │
+│  - TLS terminated at Gateway (SIMPLE)                                        │
+│  - Kuadrant AuthPolicy "batch-route" (Authorino ext_authz):                  │
+│      TokenReview/SAR or API key; injects X-MaaS-Username + X-Gateway-Token   │
+│  - RateLimitPolicy (Limitador)                                               │
+│  - AuthPolicy/RateLimitPolicy are configured outside the Helm chart          │
+│         │                                                                    │
+│         │ Port: 8000/TCP                                                     │
+│         │ Protocol: HTTP (default) or HTTPS                                  │
+│         │ Encryption: None by default; TLS 1.2+ if apiserver.tls.enabled     │
+│         │ Auth: X-Gateway-Token (shared secret, constant-time compare)       │
+│         │       + X-MaaS-Username (tenant, last header value)                │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  RELEASE NAMESPACE (NetworkPolicy optional, off by default; apiserver only)  │
+│                                                                              │
+│  [batch-gateway-apiserver]  Deployment, image ghcr.io/llm-d/batch-gateway-*  │
+│  - 8000/TCP API (Service <release>-batch-gateway-apiserver, ClusterIP)       │
+│  - 8081/TCP observability: /health /ready /metrics /debug/pprof (opt-in)     │
+│      plain HTTP, no auth                                                     │
+│  - Middleware: Recovery → Request → SecurityHeaders → ProxyToken →           │
+│      RequireTenant; 401 on token/tenant failure                              │
+│  - allowAnonymousTenant=true disables token + tenant checks (dev only)       │
+│  - Never calls inference backends                                            │
+│                                                                              │
+│  [batch-gateway-processor]  StatefulSet + headless Service                   │
+│  - 9090/TCP /metrics /health /ready /debug/pprof (opt-in), plain HTTP, no    │
+│      auth                                                                    │
+│  - Forwards user Authorization header (passThroughHeaders) to inference      │
+│                                                                              │
+│  [batch-gateway-gc]  Deployment, 1 replica                                   │
+│  - 9091/TCP /metrics /health, plain HTTP, no auth                            │
+│  - Only component that talks to the Kubernetes API                           │
+│                                                                              │
+│  All containers: distroless/static:nonroot, UID 65532                        │
+│                                                                              │
+│  No RPC between components; they coordinate through PostgreSQL, the file    │
+│  store and (optionally) Redis.                                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+          │                      │                       │
+          ▼                      ▼                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EGRESS                                                                      │
+│                                                                              │
+│  processor → Internal Gateway "batch-llm-route" → llm-d router/EPP → vLLM    │
+│    Port: configured URL   Protocol: HTTP/HTTPS                               │
+│    Encryption: optional TLS 1.2+, custom CA, optional mTLS client cert       │
+│    Auth: forwarded user Bearer token (Kuadrant SAR on inferencepools)        │
+│          and/or static inference-api-key Bearer                              │
+│    Notes: 403 surfaces as a per-line failure; no TokenRateLimitPolicy;       │
+│           AIMD backoff on 429/5xx (global 100, per-endpoint 10, min 5)       │
+│                                                                              │
+│  processor → Redis/Valkey (async redis-sortedset mode)                       │
+│    Port: URL-defined   Protocol: TCP   Encryption: optional TLS              │
+│    Auth: password in redis-url                                               │
+│    Consumer: llm-d-async dispatcher → llm-d router (HTTP/HTTPS)              │
+│                                                                              │
+│  all components → PostgreSQL                                                 │
+│    Port: URL-defined (5432 typical)   Protocol: TCP (pgx)                    │
+│    Encryption: per sslmode in URL   Auth: password in postgresql-url         │
+│                                                                              │
+│  all components → S3-compatible storage                                      │
+│    Port: 443/TCP  Protocol: HTTPS  Encryption: TLS (AWS SDK default)         │
+│    Auth: access key ID + s3-secret-access-key                                │
+│                                                                              │
+│  all components → storage.googleapis.com (if GCS)                            │
+│    Port: 443/TCP  Protocol: HTTPS  Encryption: TLS                           │
+│    Auth: GCP ADC / Workload Identity                                         │
+│                                                                              │
+│  gc → Kubernetes API                                                         │
+│    Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+                     │
+│    Auth: in-cluster ServiceAccount token (namespaced Role)                   │
+│                                                                              │
+│  apiserver, processor → OpenTelemetry Collector (optional)                   │
+│    Port: 4317/TCP  Protocol: OTLP/gRPC                                       │
+│    Encryption: PLAINTEXT by default (insecure: true)   Auth: none            │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ClusterRoles.
+- Role: <gc-fullname>-pod-watcher (namespaced; created when gc.enabled and
+  gc.config.reconciler.enabled)
+  - API Group "":   pods          — get, list, watch
+  - API Group apps: statefulsets  — get, list, watch
+- RoleBinding: <gc-fullname>-pod-watcher → GC ServiceAccount (release namespace)
+- API server and processor ServiceAccounts: no bindings, but automount: true
+  (they mount tokens they never use)
+
+Authentication & Authorization:
+- Gateway (Kuadrant AuthPolicy, batch-route): caller authN + RateLimitPolicy,
+  injects X-MaaS-Username and X-Gateway-Token
+- API server: shared proxy token + mandatory tenant header; 401 on failure
+- Per-object: tenant_id filter on every PostgreSQL query; cross-tenant → 404
+- Inference: per-request SAR on inferencepools at internal batch-llm-route
+- Observability ports 8081/9090/9091: no auth; open in-cluster by default
+- Risks: proxy must overwrite client-supplied tenant header; any holder of
+  the proxy token who can reach 8000/TCP can impersonate any tenant
+
+Service Mesh Configuration:
+- None defined by the component. TLS is terminated at the Platform Gateway.
+  Gateway → apiserver hop is plain HTTP unless apiserver.tls.enabled.
+
+Secrets:
+- batch-gateway-secrets (Opaque, manual, mounted at /etc/.secrets, no rotation)
+  - postgresql-url        PostgreSQL URL with credentials
+  - redis-url             Redis URL (async redis mode)
+  - inference-api-key     Bearer key for inference gateway (optional)
+  - s3-secret-access-key  S3 secret key
+  - apiserver-proxy-token Shared token, also set in Kuadrant AuthPolicy;
+                          read once at startup, restart required to rotate
+- <apiserver-fullname>-tls (kubernetes.io/tls) - API serving cert at /etc/tls;
+  cert-manager or manual; loaded once at start (pod restart to pick up renewal)
+- Processor gateway TLS files (tlsCaCertFile, tlsClientCertFile/KeyFile) -
+  user-mounted CA / mTLS client cert for router
+
+Crypto / FIPS:
+- Server TLS: min TLS 1.2 (1.2/1.3 configurable), Go cipher suites, ALPN h2/http1.1
+- Client TLS: min TLS 1.2; tlsInsecureSkipVerify available (testing only, default false)
+- Build: CGO_ENABLED=0 static pure-Go, no strictfipsruntime → would fail
+  check-payload; no Konflux Dockerfile on this branch

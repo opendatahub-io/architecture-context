@@ -1,0 +1,43 @@
+sequenceDiagram
+    autonumber
+    participant Client as External Client
+    participant GW as RHOAI Gateway / KServe Route<br/>443/TCP HTTPS (TLS, platform)
+    participant Proxy as kube-rbac-proxy sidecar<br/>(optional, platform-defined port)
+    participant REST as MLServer REST<br/>8080/TCP HTTP (no TLS)
+    participant DP as DataPlane + Runtime<br/>(in-process / parallel worker)
+    participant SI as KServe storage-initializer
+    participant Store as Model Storage<br/>S3 / PVC / OCI 443/TCP
+    participant Vol as /mnt/models<br/>(shared volume)
+    participant Prom as Prometheus
+    participant Met as MLServer Metrics<br/>8082/TCP HTTP
+
+    Note over SI,Vol: Flow 2: Model loading at startup
+    SI->>Store: Fetch model artifacts<br/>HTTPS/443 TLS<br/>Storage credentials (KServe-managed)
+    Store-->>SI: Artifacts
+    SI->>Vol: Write artifacts (filesystem)
+    REST->>Vol: mlserver start /mnt/models<br/>read model-settings.json + artifacts
+    Note over REST,DP: Trusted runtime allowlist check on implementation<br/>(PRODUCTION mode when trusted-runtimes.json exists)
+    REST->>DP: Load model (sklearn/xgboost/lightgbm/onnx)
+    Note over REST: /v2/health/ready reports not-ready until model loaded<br/>(MLSERVER_EMPTY_REGISTRY_READINESS=false)
+
+    Note over Client,DP: Flow 1: REST inference via KServe (RHOAI default)
+    Client->>GW: POST /v2/models/{model}/infer<br/>HTTPS/443 TLS<br/>Bearer token (when auth enabled)
+    alt InferenceService auth enabled
+        GW->>Proxy: Forward HTTPS (TLS, platform)
+        Proxy->>Proxy: TokenReview / SubjectAccessReview
+        Proxy->>REST: HTTP/8080 plaintext<br/>No in-process auth
+        REST->>DP: DataPlane.infer()<br/>IPC (multiprocessing queue)
+        DP-->>REST: InferenceResponse
+        REST-->>Proxy: V2 JSON response
+        Proxy-->>GW: Response
+    else auth disabled
+        GW->>REST: via predictor Service 80 to 8080<br/>HTTP plaintext, no auth
+        REST->>DP: DataPlane.infer()<br/>IPC (multiprocessing queue)
+        DP-->>REST: InferenceResponse
+        REST-->>GW: V2 JSON response
+    end
+    GW-->>Client: JSON response
+
+    Note over Prom,Met: Flow 3: Metrics scrape
+    Prom->>Met: GET /metrics<br/>HTTP/8082 plaintext, no auth
+    Met-->>Prom: Prometheus metrics

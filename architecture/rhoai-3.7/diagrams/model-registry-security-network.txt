@@ -1,0 +1,193 @@
+MODEL REGISTRY (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/model-registry.md
+Repository: red-hat-data-services/model-registry @ 665dbb6 (branch rhoai-3.7)
+Images: quay.io/rhoai/odh-model-registry-rhel9 (Go, registry + catalog servers)
+        quay.io/rhoai/odh-model-registry-job-async-upload-rhel9 (Python Job)
+
+NOTE: In RHOAI, model-registry-operator creates per-instance registry Deployments,
+Services, kube-rbac-proxy and DB wiring. External exposure (Gateway API HTTPRoute)
+is created by the operators, not by this repository. The Kustomize manifests in
+this repo are upstream Kubeflow / development manifests.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User Browser]                                                              │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: OAuth / bearer token                                         │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS                                                                     │
+│                                                                              │
+│  [Platform Gateway -> odh-dashboard model-registry BFF]                      │
+│  - BFF auth: bearer token (user_token) or internal SA + SubjectAccessReview  │
+│  - Per-request SAR: services get/list in namespace, batch/jobs list          │
+│         │                                                                    │
+│         ├──► [Kubernetes API]                                                │
+│         │     Port: 6443/TCP | HTTPS | TLS 1.2+ | SA / user token            │
+│         │     SAR, Service discovery (label component=model-registry),       │
+│         │     create Secret / ConfigMap / batch/v1 Job (async upload)        │
+│         │                                                                    │
+│         │ Port: 8443/TCP (https-api)    or 8080/TCP (http-api)               │
+│         │ Protocol: HTTPS               or HTTP                              │
+│         │ Encryption: TLS (proxy)       or none                              │
+│         │ Auth: User bearer token                                            │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - REGISTRY INSTANCE (per ModelRegistry CR)                 │
+│                                                                              │
+│  [kube-rbac-proxy]  (operator-injected)                                      │
+│  - Port: 8443/TCP HTTPS                                                      │
+│  - AuthN/AuthZ: TokenReview + SubjectAccessReview on registry Service        │
+│         │                                                                    │
+│         │ Port: 8080/TCP                                                     │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: None (in-pod loopback)                                 │
+│         │ Auth: none (already authorized by proxy)                           │
+│         ▼                                                                    │
+│  [model-registry proxy]  (/model-registry proxy)                             │
+│  - Port: 8080/TCP HTTP (plain http.ListenAndServe, CORS off by default)      │
+│  - APIs: /api/model_registry/v1/* (contract), /api/model_registry/v1alpha3/* │
+│  - Probes: /readyz/isDirty, /readyz/health (unauthenticated)                 │
+│  - In-process auth: NONE                                                     │
+│         │                                                                    │
+│         │ Port: 3306/TCP (MySQL) or 5432/TCP (PostgreSQL)                    │
+│         │ Protocol: MySQL / PostgreSQL wire                                  │
+│         │ Encryption: Optional TLS, MinVersion TLS 1.2                       │
+│         │   --embedmd-database-ssl-verify-server-cert defaults to false      │
+│         │   (chain verified when CA supplied, hostname NOT verified)         │
+│         │ Auth: DB user/password (DSN), optional client cert                 │
+│         ▼                                                                    │
+│  [MySQL / PostgreSQL]  (registry metadata, one DB/schema per instance)       │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - SHARED CATALOG                                           │
+│                                                                              │
+│  BFF ──► [model-catalog Service]                                             │
+│          Port: 8080/TCP | HTTP | no TLS (Istio sidecar when meshed)          │
+│          Auth: delegated (no in-repo AuthorizationPolicy for catalog)        │
+│         ▼                                                                    │
+│  [model-registry catalog]  (/model-registry catalog --listen=0.0.0.0:8080)   │
+│  - APIs (GET): /api/model_catalog/v1alpha1, /api/mcp_catalog/v1alpha1,       │
+│    /api/agent_catalog/v1alpha1, /api/skill_catalog/v1,                       │
+│    /api/serving_runtime_catalog/v1; probes /healthz, /readyz                 │
+│  - In-process auth: NONE                                                     │
+│  - Init containers: odh-model-metadata-collection,                           │
+│    odh-model-performance-data (seed /shared-data emptyDir)                   │
+│         │                                                                    │
+│         ├──► [model-catalog-postgres]                                        │
+│         │     Port: 5432/TCP | PostgreSQL | libpq PGSSLMODE (none default)   │
+│         │     Auth: PGUSER / PGPASSWORD                                      │
+│         │     Also holds pglock leader lock (catalog-leader, 60s / 15s)      │
+│         │                                                                    │
+│         └──► (leader replica only) EXTERNAL SERVICES below                   │
+│               huggingface.co 443/TCP HTTPS TLS, HF_API_KEY (optional)        │
+│               Git hosts 443/TCP HTTPS TLS, skill-catalog-git-credentials     │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - ASYNC UPLOAD JOB (user namespace, outbound only)         │
+│                                                                              │
+│  [async-upload Job pod]  (python -m job.entrypoint)                          │
+│  - Created by BFF with Secrets / ConfigMap (MODEL_SYNC_* env)                │
+│         │                                                                    │
+│         ├──► S3 storage           443/TCP HTTPS TLS     AWS access keys      │
+│         ├──► OCI registries       443/TCP HTTPS TLS     registry creds       │
+│         │      (TLS verify on by default; opt-out flag exists)               │
+│         ├──► Sigstore TUF/Fulcio/Rekor 443/TCP HTTPS    OIDC identity token  │
+│         │      (optional; auto-enabled when all SIGSTORE_* URLs set)         │
+│         └──► Model Registry API   443/TCP HTTPS TLS     user bearer token    │
+│                (via kube-rbac-proxy; custom CA supported)                    │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  UPSTREAM-ONLY (not built by Konflux for RHOAI 3.7)                          │
+│                                                                              │
+│  [ISVC controller]  SA: controller-controller-manager (ns: kubeflow)         │
+│  - Enabled only when INFERENCE_SERVICE_CONTROLLER=managed                    │
+│  - Probes 8081/TCP HTTP (no auth); metrics 8443/TCP HTTPS self-signed,       │
+│    TokenReview + SAR; NetworkPolicy: namespaces labeled metrics: enabled     │
+│         ├──► Kubernetes API 6443/TCP HTTPS TLS 1.2+  SA token                │
+│         └──► Registry 443/TCP HTTPS or 8080/TCP HTTP  SA bearer token        │
+│                (SKIP_TLS_VERIFY=true disables cert verification)             │
+│  [csi storage initializer]  model-registry:// -> registry 8080/TCP HTTP      │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [huggingface.co]   catalog sources        TLS (system trust)  HF_API_KEY    │
+│  [Git hosts]        skill catalog sources  TLS                 git creds     │
+│  [S3 endpoints]     model storage          TLS                 AWS keys      │
+│  [OCI registries]   ModelCar push/pull     TLS                 registry creds│
+│  [Sigstore]         model signing          TLS                 OIDC token    │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Upstream Kubeflow exposure (not the RHOAI path):
+- Istio VirtualServices model-registry, model-catalog, model-registry-ui (hosts *,
+  HTTP to backend via Kubeflow gateway)
+- AuthorizationPolicy model-registry-service allows:
+  (a) istio-ingressgateway SA principal (users authenticated by oauth2-proxy,
+      kubeflow-userid header)
+  (b) requests from the kubeflow namespace with an authorization header and no
+      kubeflow-userid (restricted to kubeflow ns, cross-tenant fix)
+- AuthorizationPolicy model-registry-ui: ingress gateway SA only
+
+RBAC Summary:
+- Registry and catalog servers: no Kubernetes RBAC required.
+- (Upstream-only controller)
+  ClusterRole: controller-model-registry-manager-role
+    - core: services                                 get, list, watch
+    - serving.kserve.io: inferenceservices           get, list, patch, update, watch
+    - serving.kserve.io: inferenceservices/finalizers create, delete, get, list,
+                                                      patch, update, watch
+  ClusterRole: controller-metrics-auth-role
+    - authentication.k8s.io: tokenreviews            create
+    - authorization.k8s.io: subjectaccessreviews     create
+  ClusterRole: controller-metrics-reader
+    - nonResourceURLs: /metrics                      get
+  Role (kubeflow): controller-leader-election-role
+    - core: configmaps                               create, delete, get, list, patch, update, watch
+    - coordination.k8s.io: leases                    create, delete, get, list, patch, update, watch
+    - core: events                                   create, patch
+  Bindings (all to SA controller-controller-manager):
+    - controller-model-registry-manager-rolebinding  (ClusterRoleBinding)
+    - controller-metrics-auth-rolebinding            (ClusterRoleBinding)
+    - controller-leader-election-rolebinding         (RoleBinding, ns kubeflow)
+- BFF (odh-dashboard build): SAR on services get/list, batch/jobs list;
+  SelfSubjectAccessReview / RulesReview for user tokens.
+
+Service Mesh / Network Policy:
+- RHOAI: auth via operator-injected kube-rbac-proxy; operator-created policies.
+- No NetworkPolicy in this repo for registry or catalog pods.
+- Catalog Deployment is Istio sidecar-injected in upstream manifests.
+
+Secrets:
+- mysql-secret (Opaque) - registry DB username/password; no rotation
+- model-catalog-postgres (Opaque) - catalog POSTGRES_USER/PASSWORD; no rotation
+- model-catalog-hf-api-key (Opaque, optional) - HF_API_KEY; no rotation
+- skill-catalog-git-credentials (Opaque, optional) - git creds; no rotation
+- registry-redhat-io-credentials (dockerconfigjson) - performance-data init image pull
+- Async-job connection Secrets (Opaque) - S3/OCI creds, REGISTRY_TOKEN,
+  CATALOG_TOKEN; created by BFF / user; no rotation
+- DB TLS cert/key/CA files (mounted) - EmbedMD DB TLS; operator / admin
+- Controller metrics cert (in-memory self-signed) - regenerated per start
+
+FIPS / Crypto:
+- Go image: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, -tags strictfipsruntime,
+  dynamic link to OpenSSL in ubi9/ubi-minimal-pqc:9.8
+- Job image: AIPCC cpu-el9.8:3.6 base (system OpenSSL); uv/uvx removed (aws-lc)
+- Hermetic Konflux builds (gomod; rpm + pip prefetch)
+
+Known Risks:
+1. Registry and catalog servers do NO in-process authentication. Any path that
+   reaches container port 8080 without kube-rbac-proxy / Istio is unauthenticated.
+2. Catalog has no in-repo AuthorizationPolicy; relies on BFF and network controls.
+3. DB TLS: hostname verification off by default (verify-ca semantics); with no CA
+   and verification off, connection is encrypted but unauthenticated.
+4. DB cipher parser accepts ChaCha20-Poly1305 (non-FIPS; rejected at runtime under
+   strictfipsruntime).
+5. Opt-in TLS-verify bypasses: controller SKIP_TLS_VERIFY, BFF INSECURE_SKIP_VERIFY,
+   Python client verify_ssl=False, job --destination-oci-enable-tls-verify=false.
+6. No row-level separation within a registry instance; catalog content and
+   HF / git credentials are shared platform-wide.

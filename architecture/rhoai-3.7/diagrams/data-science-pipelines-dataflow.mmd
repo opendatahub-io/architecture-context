@@ -1,0 +1,46 @@
+sequenceDiagram
+    autonumber
+    participant User as User / KFP SDK / Dashboard
+    participant Route as DSPA Route + auth proxy<br/>443/TCP HTTPS (DSPO-managed)
+    participant API as ml-pipeline API server<br/>8888 REST / 8887 gRPC / 8443 webhook
+    participant K8s as kube-apiserver<br/>6443/TCP HTTPS
+    participant DB as MariaDB<br/>3306/TCP MySQL
+    participant S3 as Object store<br/>9000 or 443/TCP
+    participant Argo as Argo workflow-controller
+    participant Pod as Workflow pod<br/>driver + launcher + user ctr
+    participant MLMD as MLMD gRPC<br/>8080/TCP
+    participant PA as Persistence agent
+    participant SWF as ScheduledWorkflow controller
+
+    Note over User,Pod: Flow 1 - Pipeline run submission and execution
+    User->>Route: POST /apis/v2beta1/runs<br/>HTTPS TLS 1.2+, Bearer token
+    Route->>API: Forward to 8888/TCP<br/>TLS if certs configured
+    API->>K8s: TokenReview + SubjectAccessReview<br/>if MULTIUSER, SA token
+    API->>DB: Persist run metadata<br/>MySQL, optional TLS, DB password
+    API->>S3: Read pipeline spec<br/>access key, optional TLS
+    API->>K8s: Create argoproj.io Workflow<br/>SA token
+    K8s-->>Argo: Workflow watch event
+    Argo->>Pod: Create pods (pipeline-runner SA)
+    Pod->>MLMD: Resolve/record executions<br/>gRPC 8080, optional TLS, no auth
+    Pod->>API: Cache lookup / task reporting<br/>gRPC 8887, SA token
+    Pod->>S3: Download inputs / upload outputs<br/>access key
+    API-->>Route: Run created
+    Route-->>User: JSON response
+
+    Note over PA,DB: Flow 2 - Run status persistence
+    PA->>K8s: Watch Workflows / ScheduledWorkflows<br/>6443 HTTPS, SA token
+    PA->>API: ReportService ReportWorkflow<br/>8887 gRPC / 8888 HTTP<br/>projected SA token aud pipelines.kubeflow.org
+    API->>DB: Update run status
+    PA->>K8s: Delete Workflow after TTL (86400s)
+
+    Note over API,SWF: Flow 3 - Recurring run trigger
+    API->>K8s: Create ScheduledWorkflow CR (RecurringRunService)
+    SWF->>K8s: Watch ScheduledWorkflow
+    SWF->>API: RunService CreateRun<br/>gRPC 8887, SA token
+    Note over API: Continues with Flow 1 steps 3-9
+
+    Note over User,K8s: Flow 4 - PipelineVersion admission (Kubernetes store mode)
+    User->>K8s: Create PipelineVersion<br/>user/SA token
+    K8s->>API: /webhooks/mutate-pipelineversion<br/>/webhooks/validate-pipelineversion<br/>8443 HTTPS (caBundle)
+    API->>K8s: Get parent Pipeline (SA token)
+    API-->>K8s: Admission response (failurePolicy Fail)

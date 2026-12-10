@@ -1,0 +1,47 @@
+sequenceDiagram
+    participant Admin as Platform operator / Admin
+    participant API as Kubernetes API<br/>6443/TCP HTTPS TLS 1.2+
+    participant Mgr as odh-observability manager
+    participant Ops as COO / Tempo / OTel / Loki / Perses operators
+    participant User as User / client
+    participant Router as OpenShift Router<br/>443/TCP HTTPS
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS
+    participant Gate as method-gate<br/>127.0.0.1:9092
+    participant PLP as prom-label-proxy<br/>127.0.0.1:9091
+    participant Thanos as Thanos Querier<br/>10902/TCP
+    participant Inf as Inference pods<br/>(enrolled namespaces)
+    participant Coll as data-science-collector<br/>OTLP 4317/4318
+    participant TA as TargetAllocator<br/>443/TCP mTLS
+    participant Prom as Data Science Prometheus
+    participant Backends as Tempo / LokiStack / custom exporters
+    participant WH as Webhook Service<br/>9443/TCP HTTPS
+
+    Note over Admin,Ops: Flow 1: Monitoring CR reconciliation
+    Admin->>API: Create/update Monitoring default-monitoring<br/>User/SA token
+    Mgr->>API: Watch CR, probe OperatorConditions/CRDs,<br/>read APIServer TLS profile (SA token)
+    Mgr->>API: SSA apply rendered operands, GC by<br/>part-of=monitoring label (SA token)
+    Ops->>API: Reconcile operand workloads (operator SAs)
+
+    Note over User,Thanos: Flow 2: Namespace-scoped metrics query
+    User->>Router: GET /api/v1/query?namespace=X<br/>HTTPS 443, Bearer token
+    Router->>KRP: Reencrypt TLS (service-CA)<br/>Bearer token
+    KRP->>API: TokenReview + SAR metrics.k8s.io/pods get<br/>per URL namespace (auth-delegator)
+    API-->>KRP: Allowed
+    KRP->>Gate: HTTP (in-pod, plaintext)
+    Gate->>Gate: Allow GET/HEAD only<br/>(Thanos: read-only form POST, reject body namespace)
+    Gate->>PLP: HTTP (in-pod, plaintext)
+    PLP->>Thanos: Query with injected namespace matcher<br/>Proxy SA
+    Thanos-->>User: Filtered result (via proxy chain and router)
+
+    Note over Inf,Backends: Flow 3: Telemetry ingestion
+    Inf->>Coll: OTLP gRPC/HTTP 4317/4318<br/>TLS service-CA, NetworkPolicy only
+    Coll->>TA: Fetch scrape assignments<br/>HTTPS 443, mTLS client cert
+    Coll->>Coll: Scrape ServiceMonitor/PodMonitor targets,<br/>DCGM :9400 (per-monitor auth)
+    Prom->>Coll: Scrape exporters 8889/8890/8891<br/>HTTPS TLS service-CA
+    Coll->>Backends: Export traces / usage logs / metrics<br/>TLS, SA token / Secrets
+
+    Note over User,WH: Flow 4: Monitor label injection
+    User->>API: Create ServiceMonitor/PodMonitor<br/>User token
+    API->>WH: AdmissionReview POST /mutate-prometheus-monitors<br/>TLS (cert-manager CA)
+    WH->>API: Get Namespace + default-monitoring<br/>Operator SA (live reader)
+    WH-->>API: JSON patch: add monitoring.opendatahub.io/scrape=true

@@ -1,0 +1,52 @@
+sequenceDiagram
+    %% trainer (RHOAI 3.7) - data flows
+    %% Source: architecture/rhoai-3.7/trainer.md (Data Flows 1-4)
+
+    participant RHODS as rhods-operator
+    participant User as User / SDK / Dashboard
+    participant API as Kubernetes API<br/>6443/TCP HTTPS TLS 1.2+
+    participant Op as trainer-operator<br/>(module operator)
+    participant Ctl as kubeflow-trainer-controller-manager<br/>webhook 9443 / metrics 8443 / status 10443
+    participant JS as JobSet controller
+    participant Pod as Training pods<br/>metrics 28080/TCP HTTP
+    participant Katib as Katib suggestion Service<br/>gRPC plaintext
+    participant Prom as Prometheus<br/>(monitoring namespaces)
+
+    Note over RHODS,Op: Flow 1 - Platform enablement (Trainer CR to operand install)
+    RHODS->>API: Create Trainer default-trainer + odh-trainer-config<br/>HTTPS 6443, SA token
+    Op->>API: Watch Trainer; check JobSetOperator / JobSet CRD / OLM<br/>HTTPS 6443, SA token
+    API-->>Op: Trainer spec, dependency state
+    Op->>API: Ensure namespace; SSA apply CRDs, RBAC, Deployment,<br/>webhooks, ClusterTrainingRuntimes, ImageStreams
+    Op->>API: GC stale resources; update Trainer status / releases
+
+    Note over User,Pod: Flow 2 - TrainJob submission and execution
+    User->>API: Create TrainJob<br/>HTTPS 6443, user token + training-edit RBAC
+    API->>Ctl: AdmissionReview mutate then validate<br/>HTTPS 443 to 9443, self-managed CA
+    Ctl-->>API: Allowed / patched (failurePolicy Fail)
+    API-->>User: TrainJob created
+    Ctl->>API: Create JobSet, PodGroup, Secrets/ConfigMaps, NetworkPolicy<br/>HTTPS 6443, SA token
+    JS->>API: Create Jobs / Pods<br/>HTTPS 6443, SA token
+    opt progression-tracking annotation = "true"
+        Ctl->>Pod: GET /metrics<br/>HTTP 28080, no encryption, no auth
+        Pod-->>Ctl: Training metrics
+        Ctl->>API: Patch trainer.opendatahub.io/trainerStatus annotation
+    end
+    opt TrainJobStatus gate on (off by default)
+        Pod->>Ctl: POST /apis/.../trainjobs/{name}/status<br/>HTTPS 10443, projected SA JWT
+        Ctl->>API: OIDC discovery / JWKS; SSA status apply
+        Ctl-->>Pod: 200 OK
+    end
+
+    Note over Ctl,Katib: Flow 3 - OptimizationJob (alpha, gated)
+    opt OptimizationJob gate on (off by default)
+        Ctl->>API: SSA algorithm Deployment + Service<br/>HTTPS 6443
+        Ctl->>Katib: GetSuggestions<br/>gRPC, insecure credentials, no auth
+        Katib-->>Ctl: Hyperparameter suggestions
+        Ctl->>API: Create trial TrainJobs
+    end
+
+    Note over Prom,Op: Flow 4 - Metrics scraping
+    Prom->>Ctl: GET /metrics<br/>HTTPS 8443, CA from webhook cert, Bearer + TokenReview/SAR
+    Ctl-->>Prom: Prometheus metrics
+    Prom->>Op: GET /metrics<br/>HTTPS 8443, service-ca cert, Bearer + TokenReview/SAR
+    Op-->>Prom: Prometheus metrics

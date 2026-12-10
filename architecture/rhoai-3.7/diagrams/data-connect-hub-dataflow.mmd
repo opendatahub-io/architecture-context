@@ -1,0 +1,52 @@
+sequenceDiagram
+    participant Client as User / Dashboard / SDK
+    participant GW as odh-gateway<br/>443/TCP HTTPS TLS 1.2+
+    participant KRP as kube-rbac-proxy<br/>8443/TCP HTTPS (service-ca)
+    participant REST as rest-server<br/>127.0.0.1:8080 HTTP
+    participant Flight as flight-service<br/>8443/TCP gRPC TLS
+    participant Ctrl as dc-controller
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant PG as PostgreSQL metadata<br/>5432/TCP TLS
+    participant Ext as External data store<br/>S3 / Postgres / Milvus / ...
+
+    Note over Client,PG: Flow 1: User manages connections via REST
+    Client->>GW: HTTPS /api/v1alpha1/data/connections<br/>Bearer Token + X-Tenant-Id
+    GW->>KRP: HTTPS 8443 (backend re-encrypt)<br/>Bearer Token
+    KRP->>K8s: TokenReview + SAR<br/>virtual resource, ns = X-Tenant-Id
+    K8s-->>KRP: allowed
+    KRP->>REST: HTTP loopback 8080<br/>x-remote-user / x-remote-groups
+    REST->>PG: SQL (native-tls)<br/>DB credentials
+    PG-->>REST: rows (tenant-scoped)
+    REST-->>KRP: JSON
+    KRP-->>GW: HTTPS response
+    GW-->>Client: JSON response
+
+    Note over Client,Ext: Flow 2: Data access via Arrow Flight
+    Client->>GW: gRPC/HTTP2 FlightService (DoGet...)<br/>Bearer Token + X-Tenant-Id
+    GW->>Flight: gRPC TLS 8443
+    Flight->>K8s: TokenReview + SAR data-store get<br/>(SA dch-flight-service-sa, cached 60s)
+    K8s-->>Flight: allowed
+    Flight->>PG: resolve connection (credentials_ref)
+    Flight->>K8s: read tenant connection Secret
+    Flight->>Ext: native protocol / HTTPS (OpenSSL TLS)<br/>connection credentials
+    Ext-->>Flight: data
+    Flight-->>GW: Arrow record batches
+    GW-->>Client: Arrow stream
+
+    Note over REST,Flight: Flow 2b: REST /binary or /readiness via Flight
+    REST->>K8s: SAR: can calling user get Secret?<br/>(check_secret_access)
+    REST->>Flight: gRPC TLS 8443<br/>Bearer SA token, service-ca CA
+    Flight-->>REST: data / status
+
+    Note over Ctrl,PG: Flow 3: Operator provisioning and Flight registration
+    Ctrl->>K8s: Apply operand manifests, HTTPRoute,<br/>RBAC, NetworkPolicies (SA token)
+    Ctrl->>KRP: HTTPS POST /flights<br/>Bearer SA token, service-ca CA
+    KRP->>REST: forward (SAR flight-services create)
+    REST->>PG: store Flight instance
+
+    Note over Ctrl,K8s: Flow 4: Dashboard connection migration
+    K8s-->>Ctrl: watch Dashboard Secrets / ConfigMaps
+    Ctrl->>KRP: HTTPS create connection<br/>(credentials_ref only)
+    KRP->>REST: forward
+    REST->>PG: store connection metadata
+    Ctrl->>K8s: annotate dataconnecthub.opendatahub.io/synced

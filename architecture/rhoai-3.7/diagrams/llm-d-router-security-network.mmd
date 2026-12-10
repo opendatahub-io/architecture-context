@@ -1,0 +1,87 @@
+graph TB
+    %% llm-d-router security network topology (source: architecture/rhoai-3.7/llm-d-router.md)
+
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client[Client]
+        Media["External media URLs<br/>443/TCP HTTPS<br/>system CAs"]
+    end
+
+    subgraph Ingress["INGRESS (Shared Gateway)"]
+        Gateway["Gateway<br/>Envoy / Istio / AgentGateway<br/>HTTPRoute → InferencePool"]
+        DR["Istio DestinationRule<br/>tls.mode SIMPLE<br/>insecureSkipVerify: true"]
+    end
+
+    subgraph Cluster["CLUSTER INTERNAL (no NetworkPolicy / AuthorizationPolicy shipped)"]
+        direction TB
+
+        subgraph NS_Pool["Namespace: release / InferencePool namespace"]
+            EPP["EPP Endpoint Picker<br/>SA: epp<br/>9002 ext_proc TLS 1.2+, optional mTLS<br/>9003 health plaintext<br/>9090 metrics TokenReview+SAR<br/>5557 ZMQ plaintext"]
+            Coordinator["Coordinator (optional)<br/>8080/TCP HTTPS TLS 1.2+, no auth<br/>9090 metrics, no auth"]
+
+            subgraph DecodePod["Decode model-server pod"]
+                Sidecar["pd-sidecar<br/>8000/TCP HTTPS TLS 1.2+<br/>no auth, SSRF allowlist off by default"]
+                Decoder["Local decoder<br/>localhost:8200 HTTP"]
+            end
+
+            ModelServers["Model-server pods vLLM/SGLang<br/>pool target port e.g. 8000<br/>KV events publisher 5557"]
+            Prefill["Remote prefill / encode workers<br/>header-supplied host:port"]
+            Render["vLLM render service<br/>8000/TCP"]
+            CoordRender["Rendering service<br/>8080/TCP"]
+            LatPred["Latency predictor<br/>8000, 8001+/TCP"]
+        end
+
+        subgraph Shared["Shared / optional services"]
+            Redis[("Redis 7.4+<br/>RESP, rediss:// optional")]
+            OTel["OTel Collector<br/>4317/TCP OTLP/gRPC"]
+            Prom["Prometheus / Prometheus Operator"]
+        end
+    end
+
+    subgraph ControlPlane["CONTROL PLANE"]
+        K8s["Kubernetes API<br/>6443/TCP HTTPS TLS 1.2+"]
+    end
+
+    %% Ingress path
+    Client -->|HTTPS/443<br/>TLS Gateway-defined<br/>Gateway-defined auth| Gateway
+    Gateway -->|gRPC/9002 ext_proc<br/>TLS 1.2+ self-signed<br/>no auth by default| EPP
+    DR -.->|applies to| EPP
+    Gateway -->|HTTP/HTTPS 8000<br/>Deployment-defined TLS<br/>no auth| ModelServers
+    Gateway -->|HTTPS/8000<br/>TLS 1.2+<br/>no auth| Sidecar
+
+    %% P/D disaggregation
+    Sidecar -->|HTTP/8200 localhost<br/>no auth| Decoder
+    Sidecar -->|HTTP/HTTPS header-supplied port<br/>optional TLS, per-stage skip-verify<br/>no auth| Prefill
+    Prefill -.->|KV transfer NIXL/Mooncake/MoRI-IO<br/>8998, 14579<br/>no auth| Decoder
+
+    %% EPP egress
+    EPP -->|HTTP/HTTPS metrics scrape<br/>InsecureSkipVerify default<br/>no auth| ModelServers
+    ModelServers -->|ZMQ/5557<br/>plaintext<br/>no auth| EPP
+    EPP -->|HTTP/HTTPS 8000<br/>optional TLS / mTLS| Render
+    EPP -.->|HTTP 8000, 8001+<br/>no TLS, no auth| LatPred
+    EPP -.->|RESP<br/>per-URL TLS<br/>URL password| Redis
+    EPP -.->|OTLP/gRPC 4317| OTel
+    EPP -->|HTTPS/6443<br/>TLS 1.2+<br/>SA token| K8s
+    Sidecar -.->|HTTPS/6443<br/>SA token, only with SSRF protection| K8s
+    Prom -->|HTTP/HTTPS 9090<br/>Bearer SA token<br/>TokenReview + SAR| EPP
+
+    %% Coordinator
+    Client -->|HTTPS/8080<br/>TLS 1.2+<br/>no auth| Coordinator
+    Coordinator -->|HTTP/80<br/>no TLS default<br/>HMAC trusted-caller| Gateway
+    Coordinator -->|HTTP/8080<br/>no TLS default<br/>no auth| CoordRender
+    Coordinator -.->|RESP async broker<br/>URL credentials| Redis
+    Coordinator -->|HTTPS/443<br/>TLS system CAs| Media
+
+    %% Styling
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef component fill:#4a90e2,stroke:#2a5d9f,stroke-width:2px,color:#fff
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef controlplane fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+
+    class Client,Media external
+    class Gateway,DR ingress
+    class EPP,Coordinator,Sidecar component
+    class Decoder,ModelServers,Prefill,Render,CoordRender,LatPred internal
+    class Redis,OTel,Prom externalservice
+    class K8s controlplane

@@ -1,0 +1,220 @@
+DATA CONNECT HUB (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/data-connect-hub.md (commit c68bc95, branch rhoai-3.7)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User / ODH Dashboard / Python SDK / Arrow Flight client]                   │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS (REST) | gRPC over HTTP/2 (Flight)                 │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: Bearer Token + X-Tenant-Id header (tenant namespace)         │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform Gateway - DCH does not own this)                          │
+│                                                                              │
+│  [odh-gateway]  (Gateway API, namespace: opendatahub)                        │
+│  - HTTPRoute: dch-data-connect-hub (parentRef odh-gateway)                   │
+│  - TLS: terminate at gateway, re-encrypt to backend service-ca certs         │
+│  - Routes:                                                                   │
+│      /health (exact), /api/v1alpha1/data/connections,                        │
+│      /api/v1alpha1/data/connection-types, /api/v1alpha1/data/test            │
+│          → dch-rest-service:8443                                             │
+│      /arrow.flight.protocol.FlightService, /grpc.health.v1.Health            │
+│          → dch-flight-service:8443                                           │
+│  - gRPC precondition: OpenShift ingress HTTP/2 enabled AND gateway Route     │
+│    has explicit TLS cert/key (status GRPCGatewaySupported / Degraded)        │
+│  - ReferenceGrants created when routeNamespace != operand namespace          │
+│         │                                       │                            │
+│         │ 8443/TCP HTTPS                        │ 8443/TCP gRPC (HTTP/2)     │
+│         │ TLS (service-ca, cluster profile)     │ TLS (service-ca, profile)  │
+│         │ Bearer Token                          │ Bearer Token               │
+│         ▼                                       ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - OPERAND NAMESPACE (opendatahub)                          │
+│  NetworkPolicy (ingress only):                                               │
+│    REST  8443 ← gateway, dc-controller                                       │
+│    Flight 8443 ← rest-service, gateway                                       │
+│    9090 (both) ← monitoring namespaces                                       │
+│  No egress NetworkPolicies.                                                  │
+│                                                                              │
+│  ┌──────────── dch-rest-service Pod ───────────────┐                         │
+│  │ [kube-rbac-proxy] 0.0.0.0:8443 HTTPS            │                         │
+│  │  - Cert: dch-rest-service-tls (service-ca)      │                         │
+│  │  - --tls-min-version / --tls-cipher-suites      │                         │
+│  │    projected from cluster APIServer TLS profile │                         │
+│  │  - TokenReview + SAR per request                │                         │
+│  │    (path+method → virtual resource+verb,        │                         │
+│  │     SAR namespace = X-Tenant-Id)                │                         │
+│  │  - --ignore-paths=/health                       │                         │
+│  │        │                                        │                         │
+│  │        │ 127.0.0.1:8080/TCP HTTP (loopback)     │                         │
+│  │        │ Encryption: none (in-pod)              │                         │
+│  │        │ Auth: x-remote-user / x-remote-groups  │                         │
+│  │        │       (groups split on '|')            │                         │
+│  │        ▼                                        │                         │
+│  │ [rest-server] (Rust, actix-web)                 │                         │
+│  │  - ServiceAccount: dch-rest-service-sa          │                         │
+│  │  - check_secret_access: SAR that CALLING USER   │                         │
+│  │    can get the referenced Secret before REST    │                         │
+│  │    uses its own SA (confused-deputy guard)      │                         │
+│  │  - Auth cache TTL 60s                           │                         │
+│  │  - /metrics 0.0.0.0:9090 HTTP, no auth          │                         │
+│  └────────┬────────────────────────────────────────┘                         │
+│           │ 8443/TCP gRPC (Arrow Flight)                                     │
+│           │ TLS, CA: dch-flight-service-ca (/etc/tls/flight/ca.crt)          │
+│           │ Auth: Bearer SA token (dch-rest-service-sa)                      │
+│           │ Used for: /connections/{id}/binary, /readiness                   │
+│           ▼                                                                  │
+│  ┌──────────── dch-flight-service Pod ─────────────┐                         │
+│  │ [flight-server] (Rust, tonic/arrow-flight 60.2) │                         │
+│  │  - 0.0.0.0:8443 gRPC over TLS                   │                         │
+│  │  - Cert: dch-flight-service-tls (service-ca)    │                         │
+│  │  - rustls + rustls-ossl (OpenSSL 3 FIPS)        │                         │
+│  │    P-256/P-384/P-521; min version + ciphers     │                         │
+│  │    projected; fails closed if no cert/key       │                         │
+│  │  - In-process tower AuthLayer: TokenReview      │                         │
+│  │    (optional audiences) + SAR get data-store    │                         │
+│  │    in X-Tenant-Id namespace; TTL 60s; audited   │                         │
+│  │  - grpc.health.v1.Health: no auth               │                         │
+│  │  - ServiceAccount: dch-flight-service-sa        │                         │
+│  │  - /metrics 0.0.0.0:9090 HTTP, no auth          │                         │
+│  └─────────────────────────────────────────────────┘                         │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - CONTROLLER NAMESPACE (dc-controller-system)              │
+│                                                                              │
+│  [dc-controller]  ServiceAccount: dc-controller-manager                      │
+│  - 8081/TCP HTTP /healthz, /readyz (no auth)                                 │
+│  - 8443/TCP HTTPS /metrics (disabled by default; Bearer TokenReview + SAR)   │
+│    NetworkPolicy: namespaces labeled metrics: enabled                        │
+│  - Go: GOEXPERIMENT=strictfipsruntime, CGO_ENABLED=1, ubi9-minimal-pqc       │
+│  - TLS: cluster APIServer profile (Intermediate fallback);                   │
+│    SecurityProfileWatcher restarts manager on change                         │
+│         │                                                                    │
+│         │ 8443/TCP HTTPS → dch-rest-service (kube-rbac-proxy)                │
+│         │ TLS: service-ca CA                                                 │
+│         │ Auth: Bearer SA token                                              │
+│         │ Purpose: POST /flights, seed connection types, Dashboard migration │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [Kubernetes API server]  6443/TCP HTTPS, TLS 1.2+, SA tokens                │
+│  - kube-rbac-proxy: TokenReview, SAR                                         │
+│  - rest-server:     SAR, Secret get/create/patch/delete in tenant namespaces │
+│  - flight-server:   TokenReview, SAR, Secret get                             │
+│  - dc-controller:   reconcile operands; watch CRs, Namespaces,               │
+│                     cluster-wide Secrets/ConfigMaps, Auth CR, APIServer      │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress, unrestricted by NetworkPolicy)                   │
+│                                                                              │
+│  [PostgreSQL metadata store] (user-provided, shared by all tenants)          │
+│  - 5432/TCP (configurable), PostgreSQL wire, TLS via native-tls/OpenSSL      │
+│  - Auth: credentials from Secret dch-database-config (secret-config.toml)    │
+│  - Clients: rest-server, flight-server                                       │
+│  - Tenant isolation: application row filter only (pg-meta-store)            │
+│  - Holds credentials_ref only, never credentials                             │
+│                                                                              │
+│  [S3-compatible object storage]   443/TCP HTTPS, TLS 1.2+ (OpenSSL),         │
+│                                   AWS SigV4 (HMAC-SHA256 via OpenSSL EVP)    │
+│  [PostgreSQL / pgvector sources]  5432/TCP, TLS (native-tls)                 │
+│  [Milvus]                         19530/TCP typical, gRPC, TLS if configured │
+│  [Elasticsearch]                  9200/TCP typical, HTTPS, TLS if configured │
+│  [Neo4j]                          7687/TCP typical, Bolt, TLS if configured  │
+│  [URI / Hugging Face / OCI]       443/TCP HTTPS, TLS 1.2+, token or none     │
+│  - Client: flight-server (and rest-server for /test/credentials, readiness)  │
+│  - Auth: connection credentials from tenant-namespace Secret                 │
+│                                                                              │
+│  [OTLP collector] (optional)  user-configured, gRPC/HTTP, TLS or insecure    │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: dc-controller-manager-role (SA dc-controller-manager, cluster-wide)
+  - dataconnecthub.opendatahub.io: dataconnectservices, initdataconnections,
+    initdataconnectiontypes (+status, finalizers): full CRUD
+  - dataconnecthub.opendatahub.io (virtual): data-connections,
+    data-connection-types: create, delete, get, patch; data-store: get;
+    flight-services: create
+  - core: secrets (CLUSTER-WIDE): create, delete, get, list, patch, watch
+  - core: configmaps, services, serviceaccounts, namespaces: full CRUD
+  - apps: deployments: full CRUD
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles,
+    rolebindings: full CRUD
+  - networking.k8s.io networkpolicies; gateway.networking.k8s.io httproutes,
+    referencegrants, gateways; monitoring.coreos.com servicemonitors: full CRUD
+  - tokenreviews, subjectaccessreviews: create
+  - config.openshift.io apiservers, ingresses: get, list, watch
+  - operator.openshift.io ingresscontrollers, route.openshift.io routes: get
+  - services.platform.opendatahub.io auths: get, list, watch
+  ⚠ Largest blast radius in the component (cluster-wide Secrets + RBAC CRUD).
+- ClusterRole: dc-controller-metrics-auth-role - tokenreviews/SARs create
+- ClusterRole: dc-controller-metrics-reader - nonResourceURL /metrics get
+- ClusterRole: dch-rest-service-data-access (SA dch-rest-service-sa, cluster)
+  - dataconnecthub.opendatahub.io data-store: get
+- ClusterRole: dch-kube-rbac-proxy-auth-review (SA dch-rest-service-sa, cluster)
+  - tokenreviews, subjectaccessreviews: create
+- ClusterRole: system:auth-delegator (SA dch-flight-service-sa, cluster)
+- ClusterRole: dch-rest-service-secret-access - core secrets: get, create,
+  patch, delete. Bound by RoleBinding in each tenant namespace (label
+  dataconnecthub.opendatahub.io/tenant) and in global namespaces.
+- ClusterRole: dch-flight-service-secret-access - core secrets: get.
+  Bound in global namespaces.
+- User ClusterRoles (bound per namespace by tenant admins):
+  - dch-read: data-connections, data-connection-types, data-store: get
+  - dch-read-write / dch-admin: data-connections, data-connection-types:
+    get, create, patch, delete (+ data-store get)
+  - dch-secret-export: core secrets: create
+- Global namespaces: dch-global-read (Auth CR allowed + admin groups),
+  dch-global-read-write (Auth CR admin groups)
+- dataconnectservice admin/editor/viewer: full / edit / read on
+  dataconnectservices
+
+Authentication & Authorization:
+- REST /api/v1alpha1/data/*: Bearer → kube-rbac-proxy TokenReview + SAR on
+  virtual resource/verb, namespace = X-Tenant-Id
+- REST credential use (binary/readiness/test): additional user SAR on the
+  referenced Secret (auth.rs::check_secret_access)
+- REST secret export (PUT .../exports/secrets/{name}): SAR core secrets create
+- REST /health, Flight grpc.health.v1.Health: public
+- Flight FlightService: in-process TokenReview + SAR get data-store (ADR-0001)
+- Controller metrics: Bearer TokenReview + SAR /metrics get
+- REST/Flight metrics (9090): no auth, NetworkPolicy to monitoring namespaces
+
+Service Mesh Configuration:
+- None. No Istio sidecars, PeerAuthentication or AuthorizationPolicy.
+  Pod-to-pod encryption is TLS with OpenShift service-ca certificates.
+
+Secrets:
+- dch-database-config (Opaque, secret-config.toml) - PostgreSQL metadata store
+  connection; user-provisioned, required before reconcile; no rotation
+- dch-rest-service-tls (kubernetes.io/tls) - kube-rbac-proxy serving cert;
+  OpenShift service-ca; auto-rotated
+- dch-flight-service-tls (kubernetes.io/tls) - Flight gRPC serving cert;
+  OpenShift service-ca; auto-rotated
+- dch-flight-service-ca (ConfigMap) - CA bundle for REST → Flight trust;
+  service-ca inject-cabundle; auto-rotated
+- Controller metrics cert (kubernetes.io/tls) - OpenShift overlay; service-ca
+- Tenant connection Secrets (Opaque) - data source credentials referenced by
+  credentials_ref (never stored in DB); users / Dashboard / DCH secret export
+- SA tokens (projected) - controller, REST, Flight API auth; auto-rotated
+
+Cryptography / FIPS:
+- Rust: rustls + rustls-ossl (OpenSSL 3 FIPS provider via kryoptic ossl, fork
+  branch dch-fips), native-tls for reqwest/sqlx, ring excluded by features.
+  OPENSSL_CONF=/etc/pki/tls/openssl-fips.cnf (fips=yes, TLS 1.2+, AES-GCM,
+  P-curves). DCH_REQUIRE_FIPS (opt-in) exits if FIPS inactive.
+- Go controller: GOEXPERIMENT=strictfipsruntime, CGO_ENABLED=1.
+- Go cipher filter accepts non-RC4 "insecure" suites if a Custom TLS profile
+  lists them.
+
+Notable Risks:
+- Shared service SAs act on behalf of users; protection relies on
+  check_secret_access and kube-rbac-proxy secrets-create gate.
+- '|' group separator in x-remote-groups can split group names.
+- Shared PostgreSQL, tenant isolation enforced only in application.
+- No egress NetworkPolicies; unauthenticated plaintext metrics on 9090.
+- Single replica REST and Flight; no per-tenant rate limits.
+- Crypto path depends on git-pinned forks (kryoptic personal branch, sqlx fork).

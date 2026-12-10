@@ -1,0 +1,48 @@
+sequenceDiagram
+    participant Client as Browser / MLflow SDK
+    participant GW as Data Science Gateway<br/>443/TCP HTTPS TLS 1.2+
+    participant Server as MLflow server<br/>5000/TCP HTTP
+    participant Auth as kubernetes-auth plugin<br/>(in-process)
+    participant WS as kubernetes:// workspace provider<br/>(in-process)
+    participant K8s as Kubernetes API<br/>443/TCP HTTPS
+    participant DB as Backend DB<br/>5432/TCP SQL
+    participant S3 as S3 / S3-compatible<br/>443/TCP HTTPS
+
+    Note over WS,K8s: Flow 3 - Workspace discovery (background)
+    WS->>K8s: List/watch namespaces<br/>Pod ServiceAccount token, TLS 1.2+
+    K8s-->>WS: Namespaces (= read-only workspaces)
+
+    Note over Client,DB: Flow 1 - Tracking request
+    Client->>GW: REST /mlflow/api/2.0/mlflow/*<br/>Bearer token + X-MLFLOW-WORKSPACE
+    GW->>Server: HTTP 5000/TCP (backend TLS operator-dependent)<br/>Forwarded bearer token
+    Server->>Server: Host allow-list, CORS, cross-origin checks
+    Server->>Auth: Authorize request
+    Auth->>K8s: SelfSubjectAccessReview<br/>mlflow.kubeflow.org pseudo-resource in workspace namespace<br/>Caller's bearer token
+    K8s-->>Auth: allowed / denied
+    Auth-->>Server: Decision (403 if denied)
+    Server->>WS: Resolve and validate workspace
+    Server->>DB: SQL query filtered by workspace<br/>DB credentials (encryption configurable)
+    DB-->>Server: Rows
+    Server-->>GW: JSON response
+    GW-->>Client: HTTPS response
+
+    Note over Client,S3: Flow 2 - Artifact upload/download (served artifacts)
+    Client->>GW: PUT/GET /api/2.0/mlflow-artifacts/artifacts/...<br/>Bearer token + workspace header
+    GW->>Server: HTTP 5000/TCP, forwarded bearer
+    Server->>Auth: Authorize (SSAR as above)
+    Auth->>K8s: SelfSubjectAccessReview
+    K8s-->>Auth: allowed
+    Server->>S3: Stream object at workspaces/{ws}/...<br/>HTTPS TLS 1.2+, AWS access keys / IAM
+    S3-->>Server: Object / ack
+    Server-->>GW: Artifact stream
+    GW-->>Client: HTTPS response
+
+    Note over Client,DB: Flow 4 - GenAI trace ingestion
+    Client->>GW: POST /v1/traces (OTLP/HTTP protobuf)<br/>Bearer token + workspace header
+    GW->>Server: HTTP 5000/TCP, forwarded bearer
+    Server->>Auth: Authorize (SSAR)
+    Auth->>K8s: SelfSubjectAccessReview
+    K8s-->>Auth: allowed
+    Server->>DB: Insert trace/span rows<br/>5432/TCP SQL
+    Server-->>GW: 200 OK
+    GW-->>Client: HTTPS response

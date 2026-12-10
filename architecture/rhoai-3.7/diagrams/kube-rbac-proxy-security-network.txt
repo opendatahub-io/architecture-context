@@ -1,0 +1,126 @@
+kube-rbac-proxy - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kube-rbac-proxy.md
+Image:  quay.io/rhoai/odh-kube-rbac-proxy-rhel10 (v0.21.1 fork, commit ec2408d)
+Note:   This repo ships no RHOAI Services, Ingress, RBAC or Secrets. Ports below are the
+        conventional consumer-defined values (8443 listener, 127.0.0.1:8080 upstream).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  INGRESS / CALLERS                                                           │
+│                                                                              │
+│  [RHOAI Gateway / HTTPRoute (Envoy)]        [In-cluster caller: Prometheus]  │
+│         │                                           │                        │
+│         │ Port: 8443/TCP                            │ Port: 8443/TCP         │
+│         │ Protocol: HTTPS (h2 / HTTP/1.1)           │ Protocol: HTTPS        │
+│         │ Encryption: TLS 1.2+ (operator profile)   │ Encryption: mutual TLS │
+│         │ Auth: Bearer token (TokenReview)          │ Auth: x509 client cert │
+│         │       or OIDC JWT (--oidc-issuer)         │  vs --client-ca-file   │
+│         │                                           │  (CN=user, O=groups)   │
+│         ▼                                           ▼                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  WORKLOAD POD (consumer namespace) - TRUST BOUNDARY = kube-rbac-proxy        │
+│                                                                              │
+│  [kube-rbac-proxy sidecar]                                                   │
+│  - Listen: --secure-listen-address (conventionally 0.0.0.0:8443/TCP)         │
+│  - TLS: min/ciphers/curves from --tls-min-version / --tls-cipher-suites /    │
+│         --tls-curve-preferences (defaults: TLS 1.2 min, Go defaults)         │
+│  - TLS max: unconstrained (TLS 1.3 allowed); NextProtos h2, http/1.1         │
+│  - ClientAuth: RequestClientCert (verification done by authenticator)        │
+│  - Serving cert: --tls-cert-file/--tls-private-key-file, hot-reloaded;       │
+│    SELF-SIGNED FALLBACK if unset                                             │
+│  - Handler chain:                                                            │
+│      timeouts -> strip x-remote-* headers -> allow-paths (404)               │
+│      -> [ignore-paths => NO AUTH, straight to upstream]                      │
+│      -> authN (TokenReview 2m cache | x509 | OIDC JWT; anonymous disabled)   │
+│      -> authZ union(static allow-list, SAR 5m allow / 30s deny cache)        │
+│      -> optional x-remote-user / x-remote-groups -> ReverseProxy             │
+│  - Timeouts: upstream 30s, auth 30s, read-header 10s, idle 60s,              │
+│    HTTP/2 read-idle 30s / ping 30s; HTTP/2 max streams 100                   │
+│         │                                                                    │
+│         │ Port: 8080/TCP on 127.0.0.1 (typical, --upstream)                  │
+│         │ Protocol: HTTP (or HTTPS, or h2c via --upstream-force-h2c)         │
+│         │ Encryption: None on localhost; optional TLS 1.2+ / mTLS            │
+│         │   (--upstream-ca-file, --upstream-client-cert-file; verify never   │
+│         │    disabled)                                                       │
+│         │ Auth: none / client cert; optional identity headers                │
+│         ▼                                                                    │
+│  [Upstream application container]                                            │
+│  - Receives only authorized traffic (except --ignore-paths matches)          │
+│  - RISK: if bound to pod IP instead of localhost and no NetworkPolicy,       │
+│    upstream port is reachable directly, bypassing the proxy                  │
+│                                                                              │
+│  [/healthz probe server]  --proxy-endpoints-port (off by default)            │
+│  - HTTPS, cloned TLS config, NO AUTH, bounded read timeout                   │
+│                                                                              │
+│  [Deprecated plaintext listener]  --insecure-listen-address (off by default) │
+│  - HTTP / h2c, NO ENCRYPTION, same auth chain                                │
+│         │                                                                    │
+│         │ Port: 6443/TCP (via kubernetes.default.svc:443)                    │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+ (client-go defaults)                          │
+│         │ Auth: ServiceAccount token (in-cluster) or kubeconfig              │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [Kubernetes API server]                                                     │
+│  - POST authentication.k8s.io/v1 TokenReview                                 │
+│  - POST authorization.k8s.io/v1 SubjectAccessReview                          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (optional, OIDC mode only)                                │
+│                                                                              │
+│  [OIDC Issuer]                                                               │
+│  - Port: 443/TCP, HTTPS (issuer URL must be https)                           │
+│  - Encryption: TLS, system trust store or --oidc-ca-file                     │
+│  - Auth: none (discovery + JWKS retrieval)                                   │
+│  - JWT: --oidc-sign-alg (default RS256), audience = --oidc-clientID          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  LOGGING (optional)                                                          │
+│                                                                              │
+│  [stdout -> log collector]                                                   │
+│  - OCSF 1.9.0 API Activity (class_uid 6003, activity 99 "Inference",         │
+│    ai_operation profile) when --audit-log-profile=metadata                   │
+│  - Bounded 1024-event queue; "Audit Event Loss" on overflow (non-blocking)   │
+│  - X-Forwarded-For trusted only with --audit-use-forwarded-for               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (required for the proxy's ServiceAccount; granted by consumer, e.g. system:auth-delegator):
+- ClusterRole: kube-rbac-proxy
+  - API Group: authentication.k8s.io   Resources: tokenreviews          Verbs: create
+  - API Group: authorization.k8s.io    Resources: subjectaccessreviews  Verbs: create
+- ClusterRoleBinding (test fixture only): kube-rbac-proxy -> SA default/kube-rbac-proxy
+- Example caller role: metrics  (non-resource URL /metrics, verb get)
+- Caller authorization: SAR using Format1 resourceAttributes (optionally templated from
+  query/header rewrites) or Format2 endpoints[] with {name} path captures; non-resource
+  URL check if no attributes are set.
+
+Service Mesh / Gateway Configuration:
+- No service mesh resources in this repo. In RHOAI 3.x, component-operator-created
+  Gateway API HTTPRoutes route platform traffic to the sidecar's 8443/TCP port
+  (replaces RHOAI 2.x oauth-proxy pattern).
+- NetworkPolicy is left to the consumer.
+
+Secrets / Mounted Credentials (all consumer-defined):
+- Serving certificate (kubernetes.io/tls) - --tls-cert-file / --tls-private-key-file,
+  provisioned by consumer (e.g. OpenShift service-ca), auto-rotated, hot-reloaded
+  (pkg/tls/reloader.go)
+- CA bundles (ConfigMap or Secret) - --client-ca-file, --oidc-ca-file (dynamically
+  reloaded), --upstream-ca-file (read once at startup)
+- ServiceAccount token (projected) - Kubernetes API authentication, auto-rotated
+- Bearer tokens masked in klog TokenReview output (SanitizingFilter)
+
+Security Risks / Observations:
+- --ignore-paths bypasses authN/authZ entirely (identity headers still stripped);
+  mutually exclusive with --allow-paths.
+- Self-signed certificate generated when no serving cert is supplied.
+- Plaintext options: --insecure-listen-address (deprecated h2c), --upstream-force-h2c.
+- TLS compliance depends on each consumer projecting the cluster TLS profile flags;
+  no allow-list check on --tls-cipher-suites.
+- RBAC revocation lag up to 5 minutes (SAR allow cache); TokenReview cache 2 minutes.
+- Rewrites that template namespace from query/header let caller choose the namespace
+  checked; safe only if the upstream honours the same parameter.
+- Main listener has no blanket ReadTimeout (slow/large bodies allowed).
+
+FIPS:
+- Dockerfile.konflux: GOEXPERIMENT=strictfipsruntime, CGO_ENABLED=1, dynamic linking,
+  OpenSSL from UBI 10 minimal; check-payload scan in GitHub CI.
+- No MD5/SHA-1/RC4/InsecureSkipVerify in cmd/ or pkg/.

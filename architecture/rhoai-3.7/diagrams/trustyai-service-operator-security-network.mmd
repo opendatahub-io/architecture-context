@@ -1,0 +1,98 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["User / Client<br/>Bearer Token"]
+    end
+
+    subgraph Ingress["INGRESS (OpenShift Router)"]
+        Router["OpenShift Router<br/>443/TCP HTTPS<br/>reencrypt / edge Routes"]
+    end
+
+    subgraph Cluster["CLUSTER INTERNAL"]
+        direction TB
+
+        subgraph NS_Apps["Namespace: redhat-ods-applications"]
+            Module["trustyai-operator-module<br/>SA: trustyai-operator-module-controller-manager<br/>metrics 8443/TCP TLS, NO authn filter"]
+            Operator["trustyai-service-operator manager<br/>SA: trustyai-service-operator-controller-manager<br/>metrics 8443/TCP TLS + TokenReview/SAR<br/>webhook 9443/TCP TLS service-ca<br/>health 8081/TCP HTTP<br/>Egress NetworkPolicy: allow-all"]
+        end
+
+        subgraph NS_TAS["Namespace: TAS instance"]
+            TASKRP["kube-rbac-proxy<br/>8443/TCP TLS cluster profile<br/>SAR get services/name"]
+            TASITP["internal-tls-proxy<br/>4443/TCP TLS service-ca<br/>ignore-paths: /consumer/kserve/v2, /, health"]
+            TASApp["trustyai-service<br/>8080/TCP HTTP<br/>Service 80 to 8080 NO auth<br/>NetworkPolicy-restricted"]
+        end
+
+        subgraph NS_EH["Namespace: EvalHub instance"]
+            EHKRP["kube-rbac-proxy<br/>8443/TCP TLS cluster profile<br/>auth.yaml SAR rules"]
+            EHApp["eval-hub app<br/>8444/TCP HTTP loopback<br/>metrics 8081/TCP HTTP NO auth"]
+            EHMCP["EvalHub MCP (optional)<br/>8443/TCP TLS"]
+        end
+
+        subgraph NS_Tenant["Tenant Namespaces (labeled)"]
+            EHJob["EvalHub Job Pods<br/>SA: job SA"]
+            LMPod["LMEvalJob Pod<br/>lm-eval + driver on 127.0.0.1<br/>per-job NetworkPolicy"]
+        end
+
+        subgraph NS_Nemo["Namespace: NeMo instance"]
+            NemoKRP["kube-rbac-proxy<br/>8443 API / 8444 admin<br/>TLS 1.2 hardcoded ciphers incl. TLS_RSA (no PFS)"]
+            NemoApp["NeMo Guardrails server<br/>8000/TCP HTTP<br/>no-auth mode: Service 80 to 8000"]
+        end
+
+        KServe["KServe Raw / ModelMesh / Serverless loggers"]
+        Prom["Prometheus / UWM"]
+        K8sAPI["Kubernetes API Server<br/>6443/TCP HTTPS"]
+    end
+
+    subgraph ExternalServices["EXTERNAL / BACKEND SERVICES"]
+        DB["PostgreSQL / MySQL<br/>JDBC TLS verify-ca / pgx"]
+        MLflow["MLflow<br/>443/TCP HTTPS"]
+        Models["Model / LLM endpoints<br/>443 / 8443 TCP"]
+        OTel["OTel collector<br/>4317 / 4318 TCP"]
+        HF["Hugging Face Hub<br/>disabled in RHOAI"]
+    end
+
+    Client -->|HTTPS/443<br/>TLS<br/>Bearer| Router
+    Router -->|HTTPS/8443 reencrypt<br/>service-ca TLS<br/>Bearer SAR| TASKRP
+    Router -->|HTTPS/8443 reencrypt<br/>Bearer SAR| EHKRP
+    Router -.->|HTTPS/8443 reencrypt optional| EHMCP
+    Router -->|HTTPS/8443 reencrypt<br/>TLS 1.2| NemoKRP
+    Router -.->|"edge TLS, then HTTP/8000<br/>NO auth (annotation absent)"| NemoApp
+
+    TASKRP -->|HTTP loopback| TASApp
+    TASITP -->|HTTP/8080 loopback| TASApp
+    KServe -->|HTTPS 443 to 4443<br/>service-ca TLS<br/>NO auth| TASITP
+    KServe -.->|HTTP 80 to 8080<br/>plaintext, NO auth| TASApp
+    TASApp -->|JDBC TLS<br/>DB credentials| DB
+
+    EHKRP -->|HTTP/8444 loopback| EHApp
+    EHApp -->|HTTPS/6443<br/>job SA token| K8sAPI
+    EHJob -->|HTTPS/8443<br/>service-ca<br/>SA token| EHKRP
+    EHApp -->|HTTPS/443<br/>projected SA token| MLflow
+    EHApp -->|pgx / db-url secret| DB
+
+    NemoKRP -->|HTTP/8000 loopback| NemoApp
+    NemoApp -->|HTTPS/443| Models
+    LMPod -->|HTTPS/443<br/>merged CA bundle<br/>optional token| Models
+    LMPod -.->|blocked: allow-online=false| HF
+
+    Module -->|HTTPS/6443<br/>SA token<br/>apply manifests| K8sAPI
+    Operator -->|HTTPS/6443<br/>SA token| K8sAPI
+    Operator -->|HTTPS/8443<br/>TLS 1.2+<br/>SA bearer| EHKRP
+    Operator -.->|OTLP gRPC/HTTP| OTel
+    K8sAPI -->|HTTPS 443 to 9443<br/>/convert| Operator
+    K8sAPI -->|pods/exec| LMPod
+
+    Prom -->|HTTPS/8443 Bearer| Operator
+    Prom -->|HTTP/8080 /q/metrics| TASApp
+    Prom -->|HTTP/8081 NO auth| EHApp
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class Client external
+    class Router ingress
+    class Operator,TASKRP,TASITP,EHKRP,EHMCP,EHJob,LMPod,KServe,Prom,K8sAPI internal
+    class Module,TASApp,EHApp,NemoKRP,NemoApp risk
+    class DB,MLflow,Models,OTel,HF externalservice

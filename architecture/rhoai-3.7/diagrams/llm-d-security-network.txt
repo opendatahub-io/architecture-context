@@ -1,0 +1,207 @@
+llm-d (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d.md (upstream llm-d/llm-d @ b6d85b7, main)
+
+SCOPE: llm-d is a composition repository (Kustomize/Helm guides). It defines no
+CRDs, controllers, or servers. Everything below shows the reference topology
+deployed by the guides with their DEFAULT (permissive) settings. In RHOAI, KServe
+LLMInferenceService renders the equivalent resources and adds its own auth
+(kube-rbac-proxy / Authorino / Gateway policy) and TLS. That layer is NOT shown
+here.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / CLIENT (Untrusted)                                               │
+│                                                                              │
+│  [Client]                                                                    │
+│  - Sends x-llm-d-inference-fairness-id / x-llm-d-inference-objective         │
+│    headers (client-asserted; abuse vector unless a gateway strips and        │
+│    re-injects them from validated identity)                                  │
+│         │                                                                    │
+│         │ Port: 80/TCP                                                       │
+│         │ Protocol: HTTP (OpenAI /v1/*, /v1/messages, /inference/v1/generate)│
+│         │           or gRPC h2c (VllmEngine/Generate, /Embed)                │
+│         │ Encryption: None (guide default)                                   │
+│         │ Auth: None (guide default)                                         │
+│         ▼                                                                    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Gateway API)                                                       │
+│                                                                              │
+│  [Gateway llm-d-inference-gateway]                                           │
+│  - GatewayClass: Istio (only supported option on OpenShift)                  │
+│    agentgateway / Envoy AI GW / NGF / GKE elsewhere; kgateway deprecated     │
+│  - Listener: 80/TCP HTTP, no TLS                                             │
+│  - Service: ClusterIP by default (external exposure is provider-specific)    │
+│  - allowedRoutes.namespaces.from: All  (any namespace can attach routes)     │
+│  - No OpenShift Routes defined                                               │
+│         │                                   │                                │
+│         │ Port: 9002/TCP                    │ Port: 8000/TCP                 │
+│         │ Protocol: gRPC (Envoy ext-proc)   │ Protocol: HTTP                 │
+│         │ Encryption: TLS when              │ Encryption: None               │
+│         │   secure-serving=true (chart      │ Auth: None                     │
+│         │   default); plaintext required    │ Target: pod IP selected by EPP │
+│         │   for agentgateway standalone     │                                │
+│         │ Auth: None                        │                                │
+│         ▼                                   ▼                                │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  GUIDE NAMESPACE (no NetworkPolicy, ResourceQuota or LimitRange)             │
+│                                                                              │
+│  [llm-d-router EPP]  (Helm: oci://ghcr.io/llm-d/charts/llm-d-router-*)       │
+│  - Service <release>-epp ClusterIP                                           │
+│    9002/TCP gRPC ext-proc (TLS optional, no auth)                            │
+│    9090/TCP HTTP /metrics (no TLS, no auth)                                  │
+│  - Standalone mode: Envoy/agentgateway sidecar in EPP pod over localhost;    │
+│    extra Service port 80/TCP -> 8081                                         │
+│  - InferencePool failureMode: FailOpen (traffic bypasses EPP on failure)     │
+│  - Image: ghcr.io/llm-d/llm-d-router-endpoint-picker:main (floating)         │
+│                                                                              │
+│  [Model server pods - vLLM / SGLang / TRT-LLM]                               │
+│  - ServiceAccount: sa (automountServiceAccountToken: false)                  │
+│  - 8000/TCP HTTP: inference, /health, /v1/models, /metrics (no TLS/auth)     │
+│  - No per-model Service; reached by pod IP via InferencePool                 │
+│  - Upstream image vllm/vllm-openai:v0.34.0 (RHOAI substitutes RHAIIS)        │
+│  - OCP: hostPath /var/model-cache (node-wide; SELinux container_file_t)      │
+│                                                                              │
+│  P/D disaggregation:                                                         │
+│  [Decode pod]                                                                │
+│   ├─ routing-proxy sidecar (initContainer, restartPolicy: Always)            │
+│   │   - 8000/TCP HTTP, --secure-serving=false, --kv-connector=nixlv2         │
+│   │   - Image: ghcr.io/llm-d/llm-d-router-disagg-sidecar:v1.1.0              │
+│   │   - imagePullPolicy: Always                                              │
+│   │        │ Port: 8000/TCP  HTTP  None  None  ──────────▶ [Prefill vLLM]    │
+│   │        │ Port: 8200/TCP  HTTP  localhost                                 │
+│   │        ▼                                                                 │
+│   └─ decode vLLM 8200/TCP                                                    │
+│                                                                              │
+│  [Prefill vLLM] ── 5600/TCP NIXL side channel + RDMA (UCX) ──▶ [decode vLLM] │
+│     Encryption: None   Auth: None                                            │
+│     OCP: SR-IOV RoCE (openshift.io/pN_sriov_nodepolicy), Multus annotation   │
+│     Capabilities: IPC_LOCK, SYS_RAWIO, NET_ADMIN, NET_RAW (SCC not provided) │
+│                                                                              │
+│  [multimedia-downloader (Squid), optional]                                   │
+│  - Service 80/TCP -> 3128/TCP http-proxy, no auth                            │
+│  - SSL-bump variant: `ssl_bump bump all` with custom MITM CA                 │
+│                                                                              │
+│  [interactive-pod (debug helper)]                                            │
+│  - Effectively namespace-admin (see RBAC)                                    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  SERVICE MESH (modelexpress-p2p guide ONLY)                                  │
+│                                                                              │
+│  [modelexpress-server]                                                       │
+│  - Service ClusterIP 8001/TCP gRPC                                           │
+│  - Istio PeerAuthentication STRICT (mTLS)                                    │
+│  - AuthorizationPolicy: allow principal                                      │
+│    modelexpress-p2p-nvidia-gpu-vllm-sa only                                  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  OPENSHIFT PLATFORM                                                          │
+│                                                                              │
+│  [Prometheus (user-workload monitoring)] --PodMonitor-->                     │
+│      EPP 9090/TCP HTTP, vLLM 8000/TCP HTTP   (no TLS, no auth)               │
+│                                                                              │
+│  [KEDA operator]                                                             │
+│         │ Port: 9091/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (CA from service-ca, injected service-ca.crt)      │
+│         │ Auth: Bearer SA token (keda-epp-metrics-reader-token)              │
+│         ▼                                                                    │
+│  [Thanos Querier thanos-querier.openshift-monitoring.svc:9091]               │
+│  - Enforcement: kube-rbac-proxy, requires cluster-monitoring-view            │
+│                                                                              │
+│  [KEDA] --6443/TCP HTTPS TLS, KEDA SA--> [Kubernetes API]                    │
+│      (scales Deployment / DisaggregatedSet)                                  │
+│                                                                              │
+│  [EPP / vLLM] --4317/TCP gRPC OTLP, plaintext, no auth--> [OTel Collector]   │
+│      (10% parent-based sampling; default endpoint http://localhost:4317)     │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [huggingface.co]                                                            │
+│  - 443/TCP HTTPS, TLS (system trust), Bearer HF_TOKEN                        │
+│  - Purpose: model weight download (default model source)                     │
+│                                                                              │
+│  [Remote multimedia origins] (via Squid)                                     │
+│  - 443/TCP HTTPS, TLS re-originated in SSL-bump mode                         │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Port Summary:
+  80/TCP    Gateway listener (HTTP), standalone router extra port, Squid Service
+  8000/TCP  Model server (vLLM) / P/D routing sidecar
+  8200/TCP  Decode vLLM behind routing sidecar (P/D)
+  5600/TCP  NIXL side channel (KV transfer, + RDMA)
+  9002/TCP  EPP ext-proc gRPC
+  9090/TCP  EPP metrics
+  8001/TCP  ModelExpress broker gRPC (mTLS)
+  3128/TCP  Squid proxy container port
+  4317/TCP  OTLP gRPC
+  9091/TCP  Thanos Querier (HTTPS)
+  6443/TCP  Kubernetes API (HTTPS)
+  443/TCP   huggingface.co, multimedia origins
+
+RBAC Summary:
+- ClusterRoleBinding: keda-epp-metrics-reader-monitoring-view
+  - SA: keda-epp-metrics-reader -> ClusterRole cluster-monitoring-view
+  - Cluster-scoped name; must be renamed per namespace to avoid collisions
+- Role: interactive-pod-editor (bound to SA interactive-pod)  [HIGH RISK]
+  - "", apps, gateway.networking.k8s.io, gateway.kgateway.dev,
+    telemetry.istio.io, monitoring.coreos.com:
+    pods, secrets, configmaps, services, deployments, statefulsets,
+    gateways, httproutes, ...
+    Verbs: get, list, watch, create, update, patch, delete
+  - rbac.authorization.k8s.io: roles, rolebindings, clusterroles,
+    clusterrolebindings
+    Verbs: get, list, watch, create, update, patch
+  - inference.networking.k8s.io, llm-d.ai, serving.kserve.io: *
+    Verbs: get, list, watch, create, update, patch, delete
+  - *: leaderworkersets
+    Verbs: get, list, watch, create, update, patch, delete
+- ClusterRole: fma-node-viewer
+  - "": nodes   Verbs: get, list, watch
+- Role: fma-launcher-pod-state-writer
+  - "": pods    Verbs: get, patch
+- Role/RoleBinding: modelexpress-server (namespace-scoped)
+- ClusterRole/ClusterRoleBinding: kube-state-metrics (slo-aware guide, read-only)
+- Model server SA "sa": automountServiceAccountToken: false, no bindings
+
+Service Mesh Configuration:
+- PeerAuthentication STRICT + AuthorizationPolicy: modelexpress-p2p guide only
+  (guides/modelexpress-p2p/security/istio-mtls-authz.yaml)
+- All other guides: no mTLS, no NetworkPolicy
+
+Authentication & Authorization:
+- Gateway :80 inference APIs    None in guides. Production must add gateway auth
+                                and strip/re-inject x-llm-d-* headers.
+- EPP ext-proc :9002            None (optional TLS). Network reachability only.
+- Routing sidecar :8000         None (--secure-serving=false)
+- ModelExpress :8001            mTLS SPIFFE principal, Istio sidecar
+- Thanos Querier :9091          Bearer SA token, kube-rbac-proxy,
+                                cluster-monitoring-view
+
+Secrets:
+- llm-d-hf-token (Opaque) - HF_TOKEN for model download; manual; no rotation
+- keda-epp-metrics-reader-token (kubernetes.io/service-account-token) - Bearer
+  token + service-ca.crt for KEDA -> Thanos; long-lived; no rotation
+- Prometheus TLS secret (kubernetes.io/tls) - self-signed RSA-2048/SHA-256,
+  10-year validity (generate-prometheus-tls-certs.sh); no rotation
+- Squid SSL-bump CA (Opaque/TLS) - MITM CA, RSA-4096; manual; no rotation
+
+Multi-Tenancy:
+- Tenant boundary: namespace for infrastructure; per-request fairness ID
+  inside a shared InferencePool (EPP Flow Control, application-enforced)
+- Gaps: client-asserted tenant headers; hostPath model cache shared node-wide;
+  Gateway accepts routes from all namespaces; Squid cache shared across pods
+
+Crypto / FIPS:
+- No Go binaries built here; no check-payload gate or Konflux pipeline
+- Upstream XPU images are Ubuntu-based (not UBI); not shipped in RHOAI
+- MD5 used only in a Squid test script (non-security)
+- No lock files or hermetic build; sources cloned by git ref
+
+Security Risks (from Architectural Analysis):
+1. Plaintext, unauthenticated defaults: Gateway HTTP :80, sidecar
+   secure-serving=false, agentgateway standalone needs plaintext EPP
+2. Floating references: ROUTER_EPP_VERSION=main, ROUTER_CHART_VERSION=v0,
+   GAIE_VERSION=latest, GATEWAY_API_VERSION=latest, imagePullPolicy: Always
+3. interactive-pod Role is effectively namespace-admin (secrets + RBAC write)
+4. Squid SSL-bump performs deliberate TLS interception; keep it scoped to
+   multimedia egress
+5. Self-signed 10-year Prometheus certificates without rotation
+6. Elevated capabilities and hostPath volumes need SCC grants the repo does
+   not provide

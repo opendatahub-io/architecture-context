@@ -1,0 +1,37 @@
+sequenceDiagram
+    participant Client as Client
+    participant Ingress as Platform Ingress<br/>Route/Gateway 443/TCP HTTPS
+    participant Init as storage-initializer<br/>(init container)
+    participant Server as autogluonserver<br/>kserve-container<br/>REST 8080/TCP, gRPC 8081/TCP
+    participant FS as /mnt/models<br/>pod filesystem
+    participant AG as AutoGluon<br/>TimeSeries/TabularPredictor
+    participant Store as Object Store<br/>S3/GCS/Azure 443/TCP
+
+    Note over Init,AG: Flow 1: Model load at startup
+    Init->>Store: Download storageUri<br/>HTTPS/443, TLS 1.2+<br/>Storage credentials
+    Store-->>Init: AutoGluon save directory
+    Init->>FS: Write model files
+    alt model_dir is a remote URI
+        Server->>Store: Storage.download() in-process<br/>HTTPS/443, TLS
+        Store-->>Server: Model artifacts
+    end
+    Server->>FS: Read model_dir (File I/O)
+    Server->>AG: TimeSeriesPredictor.load (unpickle)
+    alt time-series load fails
+        Server->>AG: TabularPredictor.load (unpickle)
+    end
+    AG-->>Server: Loaded predictor (version_compat checked)
+
+    Note over Client,AG: Flow 2: Tabular inference
+    Client->>Ingress: POST /v2/models/{name}/infer<br/>HTTPS/443, TLS (platform)<br/>Auth: platform token
+    Ingress->>Server: Forward to isvc-predictor 80 to 8080/TCP<br/>HTTP (or gRPC 8081/TCP)<br/>No in-pod TLS, no in-pod auth
+    Server->>AG: predict() / predict_proba()
+    AG-->>Server: Labels or class probabilities
+    Server-->>Ingress: v1 predictions / v2 tensors (proba_label FP64)
+    Ingress-->>Client: JSON response
+
+    Note over Client,AG: Flow 3: Time-series forecast (v1 only)
+    Client->>Server: POST /v1/models/{name}:predict<br/>8080/TCP HTTP<br/>instances + known_covariates
+    Server->>AG: TimeSeriesPredictor.predict()
+    AG-->>Server: Forecast DataFrame
+    Server-->>Client: Records: id, timestamp, mean, quantiles

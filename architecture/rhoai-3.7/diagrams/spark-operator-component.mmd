@@ -1,0 +1,111 @@
+graph TB
+    %% spark-operator (RHOAI 3.7) - component structure
+    %% Source: architecture/rhoai-3.7/spark-operator.md
+
+    PlatformOp["rhods-operator / opendatahub-operator<br/>Platform orchestrator"]
+    SparkOperatorCR["SparkOperator CR<br/>components.platform.opendatahub.io/v1alpha1<br/>Cluster singleton: default-sparkoperator"]
+    PlatformCM["ConfigMap odh-sparkoperator-config<br/>platformVersion"]
+
+    subgraph ModuleImg["Module image: odh-spark-operator-module-rhel9"]
+        Module["spark-operator-module<br/>Go controller-runtime /manager<br/>:8081 probes only"]
+        Manifests["/opt/manifests-template/<br/>baked config/overlays/rhoai"]
+        Render["Render pipeline<br/>params → kustomize → PodMonitor serverName<br/>→ webhook namespaceSelector → controller overrides"]
+        Module --> Render
+        Manifests --> Render
+    end
+
+    subgraph AppsNS["Namespace: redhat-ods-applications"]
+        subgraph CtrlDeploy["Deployment: spark-operator-controller<br/>image odh-spark-operator-rhel9, args: controller start"]
+            SAppCtrl["SparkApplication controller<br/>submission + state machine"]
+            SchedCtrl["ScheduledSparkApplication controller<br/>robfig/cron v3"]
+            SConnCtrl["SparkConnect controller<br/>server pod + Service"]
+            NPCtrl["NetworkPolicy helper<br/>OperandNetworkPolicy=true"]
+            SparkSubmit["In-pod spark-submit<br/>Java 17 + PySpark 4.2.1<br/>catatonit PID 1"]
+            TLSWatchC["TLS profile watcher"]
+            SAppCtrl --> SparkSubmit
+            SchedCtrl -->|"creates SparkApplication"| SAppCtrl
+        end
+
+        subgraph WhDeploy["Deployment: spark-operator-webhook<br/>args: webhook start, 9443/TCP"]
+            Mutators["Mutating webhooks<br/>Pod, SparkApplication,<br/>ScheduledSparkApplication, SparkConnect"]
+            Validators["Validating webhooks<br/>SparkApplication, ScheduledSparkApplication,<br/>SparkConnect; optional ResourceQuota check"]
+            CertMgr["pkg/certificate<br/>self-signed CA, RSA-2048, 10y"]
+            CAInject["Mutating/Validating WebhookConfiguration<br/>reconcilers: CA bundle injection"]
+            TLSWatchW["TLS profile watcher"]
+            CertMgr --> CAInject
+        end
+
+        WhSecret["Secret spark-operator-webhook-certs"]
+        NetPols["NetworkPolicies<br/>allow-metrics, allow-webhook,<br/>allow-egress all, allow-internal"]
+        PodMon["PodMonitors<br/>HTTPS metrics"]
+    end
+
+    subgraph CRDs["Workload CRDs: sparkoperator.k8s.io"]
+        SAppCR["SparkApplication v1beta2"]
+        SchedCR["ScheduledSparkApplication v1beta2"]
+        SConnCR["SparkConnect v1alpha1"]
+    end
+
+    subgraph JobNS["Job namespaces: spec.spark.jobNamespaces, default 'default'"]
+        Driver["Spark driver pod"]
+        Executors["Spark executor pods"]
+        UISvc["app-ui-svc<br/>4040/TCP"]
+        SCServer["SparkConnect server pod<br/>Service 15002 gRPC / 7078 / 4040"]
+        PDB["Driver PDB<br/>optional"]
+        OperandNP["Operand NetworkPolicies"]
+    end
+
+    User["Data Scientist / Pipelines / SDK"]
+    Workbench["ODH Workbench pod<br/>PySpark Connect client"]
+    K8sAPI["Kubernetes API Server"]
+    OCPConfig["apiservers.config.openshift.io/cluster<br/>TLS profile"]
+    ServiceCA["OpenShift service-CA<br/>metrics certs"]
+    Prom["OpenShift Monitoring Prometheus"]
+
+    PlatformOp -->|"creates"| SparkOperatorCR
+    PlatformOp -->|"deploys + injects env<br/>APPLICATIONS_NAMESPACE, RELATED_IMAGE_*"| Module
+    SparkOperatorCR -->|"watched by"| Module
+    PlatformCM -->|"watched by"| Module
+    Render -->|"SSA apply<br/>field owner spark-operator-module-controller"| AppsNS
+    Render -->|"SSA apply CRDs"| CRDs
+    Module -->|"status: Ready / Degraded"| SparkOperatorCR
+
+    User -->|"creates"| SAppCR
+    User -->|"creates"| SchedCR
+    User -->|"creates"| SConnCR
+    SAppCR -->|"watched by"| SAppCtrl
+    SchedCR -->|"watched by"| SchedCtrl
+    SConnCR -->|"watched by"| SConnCtrl
+
+    SparkSubmit -->|"creates"| Driver
+    Driver -->|"creates"| Executors
+    SAppCtrl -->|"creates"| UISvc
+    SAppCtrl -->|"creates"| PDB
+    SConnCtrl -->|"creates"| SCServer
+    NPCtrl -->|"creates"| OperandNP
+
+    K8sAPI -->|"admission 443→9443"| Mutators
+    K8sAPI -->|"admission 443→9443"| Validators
+    Mutators -.->|"mutates"| Driver
+    Mutators -.->|"mutates"| Executors
+    CertMgr -->|"persists"| WhSecret
+
+    Workbench -->|"gRPC 15002"| SCServer
+    TLSWatchC -->|"reads"| OCPConfig
+    TLSWatchW -->|"reads"| OCPConfig
+    ServiceCA -->|"issues metrics certs"| AppsNS
+    Prom -->|"scrapes via"| PodMon
+
+    classDef operator fill:#4a90e2,stroke:#2a5f9e,color:#fff
+    classDef crd fill:#f5a623,stroke:#b07515,color:#000
+    classDef platform fill:#7ed321,stroke:#4f8a12,color:#000
+    classDef external fill:#e8e8e8,stroke:#999,color:#000
+    classDef operand fill:#d5e8d4,stroke:#82b366,color:#000
+    classDef secret fill:#f8cecc,stroke:#b85450,color:#000
+
+    class Module,Render,Manifests,SAppCtrl,SchedCtrl,SConnCtrl,NPCtrl,SparkSubmit,TLSWatchC,Mutators,Validators,CertMgr,CAInject,TLSWatchW operator
+    class SparkOperatorCR,SAppCR,SchedCR,SConnCR crd
+    class PlatformOp,PlatformCM,Workbench,Prom platform
+    class K8sAPI,OCPConfig,ServiceCA,User external
+    class Driver,Executors,UISvc,SCServer,PDB,OperandNP,NetPols,PodMon operand
+    class WhSecret secret

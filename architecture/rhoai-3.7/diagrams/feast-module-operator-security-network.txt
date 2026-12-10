@@ -1,0 +1,133 @@
+feast-module-operator (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/feast-module-operator.md
+Control-plane-only operator: there is no user-facing data path, no Ingress/Route, and no service mesh.
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  MONITORING NAMESPACES (label network.openshift.io/policy-group:         │
+│  monitoring)                                                             │
+│                                                                          │
+│  [Prometheus]                                                            │
+│  - ServiceMonitor: insecureSkipVerify: true (config/prometheus)          │
+│         │                                                                │
+│         │ Port: 8443/TCP                                                 │
+│         │ Protocol: HTTPS                                                │
+│         │ Encryption: TLS (controller-runtime self-signed cert by        │
+│         │             default; cluster TLS profile if adherence strict)  │
+│         │ Auth: Bearer token sent but NOT validated in-process           │
+│         │       (no FilterProvider configured)                           │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  MODULE NAMESPACE (opendatahub-feast-system / chart release namespace)   │
+│                                                                          │
+│  NetworkPolicy allow-metrics-traffic: ingress 8443/TCP from monitoring   │
+│  NetworkPolicy allow-egress: ALL egress allowed (ODH-ADR-Operator-0016)  │
+│                                                                          │
+│  [Service: opendatahub-feast-metrics-service]                            │
+│  - Type: ClusterIP, 8443/TCP → targetPort 8443                           │
+│         │                                                                │
+│         ▼                                                                │
+│  [Deployment: opendatahub-feast-operator] (1 replica, leader election)   │
+│  - ServiceAccount: opendatahub-feast-operator                            │
+│  - Image: quay.io/rhoai/odh-feast-module-operator-rhel10                 │
+│  - UID 65532, limits 500m / 512Mi                                        │
+│  - Init container copy-manifests: /manifests → emptyDir /opt/manifests   │
+│  - Ports:                                                                │
+│      /metrics  8443/TCP intended. RISK: env var name mismatch means the  │
+│                server binds the default :8080 unless odh-data-config     │
+│                sets controller.metrics.bind-address                      │
+│      /healthz, /readyz  8081/TCP HTTP, no TLS, no auth (kubelet probes)  │
+│  - Restarts when the cluster TLS profile / adherence policy changes      │
+│         │                                                                │
+│         │ Port: 6443/TCP                                                 │
+│         │ Protocol: HTTPS                                                │
+│         │ Encryption: TLS 1.2+                                           │
+│         │ Auth: ServiceAccount token (opendatahub-feast-operator)        │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                │
+│                                                                          │
+│  [kube-apiserver 6443/TCP]                                               │
+│  - Watch/CRUD of FeastOperator, operand resources, RBAC, CRDs            │
+│  - Read/watch config.openshift.io/v1 APIServer (cluster TLS profile)     │
+│         ▲                                    ▲                           │
+│         │ 6443/TCP HTTPS TLS 1.2+            │ 6443/TCP HTTPS TLS 1.2+   │
+│         │ Feast operator SA token            │ DCH SA token              │
+├─────────┼────────────────────────────────────┼───────────────────────────┤
+│  OPERAND NAMESPACE (redhat-ods-applications)                             │
+│         │                                    │                           │
+│  [feast-operator-controller-manager]   [dc-controller-manager]           │
+│  - Deployed by the module              - Optional, disabled by default   │
+│  - Metrics cert: OpenShift service-CA  - Fail-closed: requires all       │
+│    (controller-manager-metrics-tls)      RELATED_IMAGE_ODH_DATA_CONNECT_ │
+│  - Reads feast-capabilities-config       HUB_* + kube-rbac-proxy envs    │
+│                                        - Reads opendatahub-dataconnecthub│
+│                                          -config in redhat-dch-infra     │
+│                                                                          │
+│  Namespaces created / kept by module (retained on removal):              │
+│  - rhoai-data-registry (hardcoded, label dataregistry.opendatahub.io/    │
+│    enabled)                                                              │
+│  - redhat-dch-infra (DCH infrastructure namespace)                       │
+└──────────────────────────────────────────────────────────────────────────┘
+
+Egress Summary:
+- Kubernetes API server, 6443/TCP HTTPS TLS 1.2+, SA token (only egress actually used)
+- The NetworkPolicy allows all egress
+
+RBAC Summary:
+- ServiceAccount: opendatahub-feast-operator
+- ClusterRole: opendatahub-feast-manager-role (ClusterRoleBinding opendatahub-feast-manager-rolebinding)
+  Superset of operand permissions (Kubernetes escalation prevention). This is the largest privilege surface.
+  - components.platform.opendatahub.io: feastoperators (full), /status (get,update,patch), /finalizers (update)
+  - core: configmaps, services, serviceaccounts: create, delete, deletecollection, get, list, patch, update, watch
+  - core: secrets: get, list, watch (cluster-wide)
+  - core: pods (create, delete, deletecollection, get, list, watch), pods/exec (create), pods/log (get)
+  - core: namespaces, persistentvolumeclaims, events
+  - apps/batch/autoscaling/policy/networking.k8s.io: deployments, jobs, cronjobs, HPA, PDB, networkpolicies: CRUD + watch
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings: CRUD + watch
+  - rbac (exact resourceNames):
+      bind, escalate: dc-controller-manager-role
+      escalate: dc-controller-dataconnecthub-{admin,editor,viewer}-role
+      bind: system:auth-delegator, dch-read, dch-read-write,
+            dch-flight-service-secret-access, dch-rest-service-secret-access
+  - apiextensions.k8s.io: customresourcedefinitions: CRUD + watch
+  - feast.dev: featurestores, /status, /finalizers: CRUD + watch
+  - dataregistry.opendatahub.io: registries, namespaces, tables, volumes, generic-tables (full CRUD), connections (use)
+  - dataconnecthub.opendatahub.io: dataconnectservices: get, list
+  - monitoring.coreos.com: servicemonitors: CRUD + watch
+  - route.openshift.io: routes (create, delete, get, list, update, watch), routes/custom-host (create, update)
+  - config.openshift.io: apiservers: get, list, watch
+  - coordination.k8s.io: leases: CRUD + watch
+  - authentication/authorization.k8s.io: tokenreviews, subjectaccessreviews: create
+  - kubeflow.org notebooks, mlflow.opendatahub.io mlflows: get, list, watch
+  - sparkoperator.k8s.io sparkapplications: create, delete, get
+  - OLM: clustercatalogs, clusterextensions (get), catalogsources, operatorconditions (list)
+  - nonResourceURL /metrics: get
+- ClusterRole: opendatahub-feast-metrics-auth-role (tokenreviews, subjectaccessreviews: create). Granted but not used by the binary.
+- Role: opendatahub-feast-leader-election-role (configmaps, leases: full CRUD; events: create, patch)
+- User helper ClusterRoles: feastoperator admin/editor (CRUD), viewer (get, list, watch), opendatahub-feast-metrics-reader (/metrics get)
+
+Service Mesh Configuration:
+- None. The component does not run in a service mesh. Network isolation relies on NetworkPolicies only.
+
+Authentication & Authorization:
+- /metrics (module): TLS only, no in-process authn/authz. Enforced by NetworkPolicy allow-metrics-traffic.
+- /healthz, /readyz: no auth (kubelet probes).
+- FeastOperator CR: Kubernetes RBAC at kube-apiserver. The CEL rule enforces the singleton name default-feastoperator.
+
+Secrets:
+- metrics-server-cert (kubernetes.io/tls): module metrics cert. The optional patch is NOT wired in by default, so the cert is self-signed.
+- controller-manager-metrics-tls (kubernetes.io/tls): Feast operand metrics cert (RHOAI). OpenShift service-CA, auto-rotated.
+- dch-database-config (Opaque): DCH PostgreSQL config (secret-config.toml). Provisioned by an administrator, not rotated.
+
+TLS / FIPS:
+- Build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, dynamic linking, ubi10/ubi-minimal (OpenSSL)
+- Metrics TLS config is built from the OpenShift APIServer TLS profile when adherence is strict
+  (minimum version, ciphers, curves). A nil profile means Intermediate. Admin-configured insecure suites are accepted.
+
+Observed Risks:
+1. Metrics bind-address env mismatch (ODH_MODULE_OPERATOR_METRICS_BIND_ADDRESS vs
+   ..._CONTROLLER_METRICS_BIND_ADDRESS). The server may bind :8080 while the Service and NetworkPolicy target 8443.
+2. /metrics has no in-process token authentication or authorization.
+3. The metrics cert is self-signed, and the ServiceMonitor uses insecureSkipVerify: true.
+4. Egress is unrestricted (allow-all NetworkPolicy).
+5. Broad ClusterRole: cluster-wide Secret read, pods/exec, and RBAC CRUD.

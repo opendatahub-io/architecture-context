@@ -1,0 +1,95 @@
+TRAINING_HUB - SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/training_hub.md
+Component type: Python library / CLI (in-process). No Services, Ingress, CRDs or RBAC.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  HOSTING POD (user namespace) - TrainJob/PyTorchJob pod or workbench    │
+│  Identity: pod ServiceAccount + env-var credentials (inherited)         │
+│                                                                         │
+│  [training_hub library / thub CLI]                                      │
+│  - Listening ports: NONE                                                │
+│  - Kubernetes API calls: NONE                                           │
+│         │                                                               │
+│         │ Process spawn (local, no network)                             │
+│         │ Env passed: PET_*, TRAINING_HUB_CALLBACKS_PATH,               │
+│         │             TRAINING_HUB_CHECKPOINT_UPLOAD_URI                │
+│         │ verl/ART subprocesses inherit FULL os.environ (all creds)     │
+│         ▼                                                               │
+│  [torchrun workers | ART spawned subprocess | verl main_ppo]            │
+│  - ART join timeout: TRAINING_HUB_JOIN_TIMEOUT (default 7200 s)         │
+│  - Local ephemeral listeners (backend-managed, not configured here):    │
+│      vLLM engine (ART), Ray cluster + vLLM rollouts (verl)              │
+│      Encryption: None   Auth: None                                      │
+│                                                                         │
+│  [Callback payload file]  mode 0600, default in checkpoint output dir   │
+│  - Workers read via TRAINING_HUB_CALLBACKS_PATH and exec() class source │
+│  - RISK: write access to that path (e.g. shared PVC) = code execution   │
+│                                                                         │
+│  [JIT checkpoint] signal-safe SIGTERM handler -> final checkpoint       │
+├─────────────────────────────────────────────────────────────────────────┤
+│  IN-CLUSTER (pod network)                                               │
+│                                                                         │
+│  ──► [Peer training pods] MASTER_ADDR:MASTER_PORT / rdzv_endpoint       │
+│        Port: user-defined/TCP   Protocol: c10d rendezvous / NCCL        │
+│        Encryption: NONE (plaintext)   Auth: NONE                        │
+│                                                                         │
+│  ──► [MLflow tracking server] MLFLOW_TRACKING_URI                       │
+│        Port: user-defined   Protocol: HTTP/HTTPS                        │
+│        Encryption: depends on URI   Auth: MLflow env auth               │
+│                                                                         │
+│  ──► [Model serving / vLLM, OpenAI-compatible] api_base/OPENAI_API_BASE │
+│        Port: user-defined (e.g. 8000/TCP)   Protocol: HTTP/HTTPS        │
+│        Encryption: depends on URL                                       │
+│        Auth: OPENAI_API_KEY (set to "dummy" if absent, then restored)   │
+│                                                                         │
+│  ──► [S3-compatible storage, ODF/MinIO]                                 │
+│        AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL / AWS_S3_ENDPOINT         │
+│        Port: 443/TCP (endpoint-defined)   Protocol: HTTPS or HTTP       │
+│        Encryption: depends on endpoint URL scheme                       │
+│        Auth: AWS credentials (botocore credential chain)                │
+│        Behavior: rank-0 uploads, 4 threads x 3 attempts, hardlink       │
+│                  staging, .upload_complete marker, write-probe at start │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet)                                           │
+│                                                                         │
+│  ──► [HuggingFace Hub - huggingface.co]                                 │
+│        Port: 443/TCP  HTTPS  TLS (library default)  Auth: HF_TOKEN opt. │
+│  ──► [Weights & Biases - api.wandb.ai] (optional)                       │
+│        Port: 443/TCP  HTTPS  TLS  Auth: WANDB_API_KEY                   │
+│  ──► [AWS S3 / GCS (gs://) / Azure Blob (abfs://)]                      │
+│        Port: 443/TCP  HTTPS  TLS  Auth: provider credential chain       │
+│  ──► [Remote OpenAI-compatible LLM provider] (GEPA)                     │
+│        Port: 443/TCP  HTTPS  TLS  Auth: OPENAI_API_KEY                  │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None defined. No ClusterRoles, Roles, RoleBindings or ServiceAccounts.
+- Authorization is inherited from the hosting TrainJob/workbench pod identity,
+  mounted credentials and platform RBAC.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication or AuthorizationPolicy.
+- torchrun/NCCL traffic is unauthenticated and unencrypted; protection relies on
+  platform NetworkPolicy, if any.
+
+Secrets (environment variables, user/runtime provisioned, no auto-rotation):
+- OPENAI_API_KEY   - GEPA LLM auth via litellm; "dummy" placeholder when absent
+- WANDB_API_KEY    - Weights & Biases auth
+- AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (credential chain) - S3 checkpoints
+- HF_TOKEN         - gated model downloads (implicit via huggingface_hub)
+
+Code Execution Surfaces:
+- Callback payload: exec() of base64 class source (adapters/serialize.py:84-100,150-161)
+- CLI/YAML callable params: importlib.import_module() on dotted paths;
+  yaml.safe_load; "trusted configs only" warning (cli.py:428-447,487,552-555)
+- trust_remote_code: exposed, default False (memory_estimator.py:186, lora.py:301)
+
+Crypto / FIPS:
+- No direct TLS or crypto in source; all TLS via third-party clients with defaults
+  (system trust store, cert validation enabled, no min TLS version set).
+- FIPS posture depends on the consuming image's OpenSSL (no container build here).
+
+Supply Chain:
+- No lock files at any layer; deps are >= lower bounds only.
+- Compromised litellm releases excluded (1.82.7, 1.82.8, 1.107.0).
+- Hermeticity has to come from downstream AIPCC/Konflux image builds.

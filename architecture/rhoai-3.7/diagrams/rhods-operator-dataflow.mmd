@@ -1,0 +1,53 @@
+sequenceDiagram
+    autonumber
+    participant Admin as Platform Admin
+    participant Browser as Browser
+    participant API as kube-apiserver<br/>6443/TCP HTTPS
+    participant Op as rhods-operator<br/>webhook 9443/TCP
+    participant Mod as Module operator
+    participant Router as OpenShift Router<br/>443/TCP HTTPS
+    participant Envoy as data-science-gateway (Envoy)<br/>443/TCP HTTPS
+    participant KAP as kube-auth-proxy<br/>8443/TCP HTTPS
+    participant OAuth as OpenShift OAuth / OIDC IdP<br/>443/TCP HTTPS
+    participant Backend as Component backend<br/>8443 or 443/TCP HTTPS
+    participant Nginx as dashboard-redirect<br/>8080/TCP HTTP
+
+    Note over Admin,Mod: Flow 1 - Platform install and module reconciliation
+    Admin->>API: Create DSCI / DSC<br/>TLS 1.2+, user token
+    API->>Op: Admission (443→9443)<br/>TLS service-ca
+    Op-->>API: Allowed / defaulted
+    Op->>API: Watch DSC, create module CRs, Platform, PlatformModule<br/>TLS 1.2+, SA token
+    Op->>API: SSA module operator Deployments/RBAC/CRDs<br/>from /opt/charts, /opt/manifests
+    Mod->>API: Reconcile component CR, report status<br/>Module SA token
+    Op->>API: Aggregate status into DSC / Platform
+
+    Note over Browser,Backend: Flow 2 - User request via Gateway (OcpRoute mode, OpenShift OAuth)
+    Browser->>Router: HTTPS rh-ai.{domain}<br/>TLS ingress cert
+    Router->>Envoy: Reencrypt 443/TCP<br/>TLS service-ca
+    Envoy->>KAP: ext_authz /oauth2/auth<br/>TLS SIMPLE, verify skipped<br/>Cookie / Bearer
+    alt Unauthenticated
+        KAP-->>Envoy: 401 / login redirect
+        Envoy-->>Browser: Redirect to IdP
+        Browser->>OAuth: Login (OAuthClient data-science)
+        OAuth-->>Browser: Redirect to /oauth2/callback
+        Browser->>Envoy: /oauth2/callback via oauth-callback-route
+        Envoy->>KAP: Callback 8443/TCP
+        KAP-->>Browser: Set _oauth2_proxy session cookie
+    else Authenticated
+        KAP-->>Envoy: 200 + x-auth-request-access-token
+    end
+    Envoy->>Backend: Lua sets Authorization: Bearer,<br/>strips _oauth2_proxy cookie<br/>TLS (DestinationRule)
+    Backend-->>Envoy: Response
+    Envoy-->>Router: Response
+    Router-->>Browser: Response
+
+    Note over Browser,Nginx: Flow 3 - Legacy URL redirect
+    Browser->>Router: rhods-dashboard.{apps} or data-science-gateway.{domain}<br/>TLS edge + HSTS
+    Router->>Nginx: HTTP 8080/TCP (plaintext)
+    Nginx-->>Browser: 301 to https://rh-ai.{domain}$request_uri<br/>or HTML deprecation page
+
+    Note over API,Op: Flow 4 - Monitor label injection
+    Admin->>API: Create ServiceMonitor / PodMonitor
+    API->>Op: /mutate-prometheus-monitors 9443/TCP<br/>failurePolicy Fail
+    Op->>API: Get Namespace + Monitoring default-monitoring<br/>SA token
+    Op-->>API: Patch: add monitoring.opendatahub.io/scrape=true

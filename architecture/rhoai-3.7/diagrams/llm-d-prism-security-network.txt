@@ -1,0 +1,131 @@
+llm-d-prism - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d-prism.md (commit c8d4d98)
+Deployment: Google Cloud Run (single stateless container). No Kubernetes/OpenShift manifests.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted - public Internet)                                 │
+│                                                                         │
+│  [Browser / React SPA]            [prism-results CLI / CI / AI agents]  │
+│   - GitHub access + refresh tokens stored in localStorage               │
+│         │                                   │                           │
+│         │ Port: 443/TCP                     │ Port: 443/TCP             │
+│         │ Protocol: HTTPS                   │ Protocol: HTTPS           │
+│         │ Encryption: TLS (Google-managed)  │ Encryption: TLS           │
+│         │ Auth: none, or                    │ Auth: X-Prism-Github-Token│
+│         │       X-Prism-Github-Token        │                           │
+│         ▼                                   ▼                           │
+├─────────────────────────────────────────────────────────────────────────┤
+│  GOOGLE CLOUD EDGE                                                      │
+│                                                                         │
+│  [Cloud Run Edge - prism.llm-d.ai]                                      │
+│  - Port: 443/TCP (external) → 8080/TCP (container)                      │
+│  - TLS Termination: edge, Google-managed certificate                    │
+│  - AuthN: NONE by default (deploy.sh --allow-unauthenticated)           │
+│  - Optional: Cloud Run IAM invoker / IAP (recommended for internal)     │
+│         │                                                               │
+│         │ Port: 8080/TCP                                                │
+│         │ Protocol: HTTP                                                │
+│         │ Encryption: None (plaintext, internal to Cloud Run)           │
+│         │ Auth: none (X-Forwarded-* headers; trust proxy = 1)           │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLOUD RUN SERVICE "prism" (app-level trust only)                       │
+│                                                                         │
+│  [Prism Express BFF - node:26-alpine, tsx server/server.js]             │
+│  - Identity: Cloud Run runtime service account (Google ADC)             │
+│  - Scaling: MAX_INSTANCES=100, CONCURRENCY=80 (prod)                    │
+│  - Rate limit: /api 50,000 req/min (effectively unlimited)              │
+│  - Body limit: 50 MB                                                    │
+│  - No health/readiness endpoints, no in-process TLS                     │
+│                                                                         │
+│  Exposed routes (all 8080/TCP HTTP):                                    │
+│  - /api/giq/*            ALL   NO AUTH - server ADC injected  [RISK]    │
+│  - /api/gcs/*            ALL   optional GitHub token; admin for writes  │
+│  - /api/results*         GET/POST/DELETE  GitHub token (role-based)     │
+│  - /api/auth/github/*    GET/POST  GitHub OAuth (state NOT validated)   │
+│  - /api/prefix-cache/data, /api/pd-disaggregation/data,                 │
+│    /api/regressions      GET   none                                     │
+│  - /api/local/*          GET   none (path-traversal guarded)            │
+│  - /api/config, agent tooling, /SKILL.md, /llms.txt, static  GET none   │
+│  - /api/avatar*          GET   none (playground only)                   │
+│         │                                                               │
+├─────────┼───────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress, all 443/TCP HTTPS, Node/SDK default TLS)    │
+│         │                                                               │
+│         ├──► [storage.googleapis.com - Google Cloud Storage]            │
+│         │     - Auth: server ADC Bearer                                 │
+│         │     - Purpose: llm-d-benchmarks reads, Results Store,         │
+│         │       prism-iam/ allowlists                                   │
+│         │                                                               │
+│         ├──► [gkerecommender.googleapis.com - GKE Recommender (GIQ)]    │
+│         │     - Auth: server ADC Bearer (unless caller sends Bearer)    │
+│         │       + caller-controlled X-Goog-User-Project                 │
+│         │     - Purpose: GIQ profiles / benchmark data                  │
+│         │                                                               │
+│         ├──► [github.com /login/oauth/access_token]                     │
+│         │     - Auth: OAuth client ID + client secret                   │
+│         │     - Purpose: code and refresh-token exchange                │
+│         │                                                               │
+│         ├──► [api.github.com /user, /orgs/{org}/memberships/{user},     │
+│         │     /orgs/{org}/public_members/{user}]                        │
+│         │     - Auth: user GitHub Bearer                                │
+│         │     - Purpose: identity and role resolution                   │
+│         │                                                               │
+│         └──► [S3-compatible endpoint (optional, RESULTS_STORE_BACKEND=s3)]│
+│               - Auth: AWS SigV4 (SDK default credential chain)          │
+│               - Purpose: Results Store + prism-iam/ allowlists          │
+│                                                                         │
+│  Browser direct egress (bypasses Prism):                                │
+│   - storage.googleapis.com, *.s3.amazonaws.com : public reads, no auth  │
+│   - www.googleapis.com/drive/v3 : GOOGLE_API_KEY (public by design)     │
+│   - github.com/login/oauth/authorize : GitHub user login                │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- Kubernetes RBAC: NONE (no ClusterRoles, Roles, bindings, or ServiceAccounts)
+- Application roles (server/oauth.ts + server/iam.ts): none / user / admin
+  - Source of roles: GitHub org (PRISM_GITHUB_ADMIN_ORG; admins → admin,
+    members → user) and allowlists prism-iam/github-{admin,user}-allowlist.txt
+  - Token validation: live call to api.github.com/user; 60 s SHA-256-keyed
+    cache on reads; always re-validated on writes; allowlist read errors fail closed
+  - POST /api/results           : user or admin (admin for direct public/promoted)
+  - POST /api/results/:id/promote: run owner only
+  - POST /api/results/:id/review : admin only
+  - DELETE /api/results/:id     : owner or admin
+  - GET  /api/results*          : public/promoted for all; others owner or admin
+  - /api/gcs/*                  : configured buckets only; DEFAULT_BUCKETS read-only;
+                                  writes only under results prefix (admin);
+                                  prism-iam/ admin-read, never writable
+  - /api/giq/*                  : unrestricted pass-through
+  - Playground mode (RESULTS_STORE_PLAYGROUND_MODE): everyone is admin "anonymous"
+    (enabled by default in docker-compose.yml)
+
+Service Mesh Configuration:
+- None. No Istio/Service Mesh, PeerAuthentication, or AuthorizationPolicy.
+- Network isolation: none at the platform level; optional Cloud Run IAM / IAP.
+
+Secrets:
+- GITHUB_CLIENT_SECRET (Cloud Run plain env var via deploy.sh --set-env-vars;
+  GH Actions secret PRISM_GITHUB_CLIENT_SECRET) - not Secret Manager, no rotation;
+  also persisted to gitignored .deploy_config
+- GITHUB_CLIENT_ID (env var) - OAuth app ID
+- GOOGLE_API_KEY (env var, injected into browser HTML as window.env) - public by design
+- Google ADC (Cloud Run metadata server / ADC JSON in dev) - short-lived tokens, auto-rotated
+- AWS credentials (SDK chain: env AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, profile, role)
+  - S3 mode only; operator-supplied; no rotation unless role-based
+- GitHub user access/refresh tokens (browser localStorage) - refresh via
+  /api/auth/github/refresh; returned in URL fragment on callback
+- prism-iam/github-{admin,user}-allowlist.txt (objects in store bucket) - managed by tools/prism-iam
+
+Key Risks (from source analysis):
+1. /api/giq/* is an unauthenticated proxy that spends the service account's GKE
+   Recommender quota/permissions; rate limit is effectively off in production.
+2. OAuth state is generated with Math.random() and never validated (login CSRF);
+   tokens live in localStorage (XSS exposure).
+3. Playground mode is a full authorization bypass if enabled in a shared deployment.
+4. OAuth client secret delivered as a plain env var, not Secret Manager.
+5. Service is public by default; GitHub sign-in gates only submit/review, not access.
+
+Crypto / FIPS:
+- No in-process TLS; outbound TLS uses Node fetch/SDK defaults (no custom ciphers).
+- node:26-alpine with Node-bundled OpenSSL; not FIPS-validated; no Konflux/check-payload gate.

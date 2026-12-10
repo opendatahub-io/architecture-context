@@ -1,0 +1,154 @@
+mcp-lifecycle-module-operator — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/mcp-lifecycle-module-operator.md (commit 399b78d)
+
+No Routes, Ingresses or Gateways are created by the module operator. All
+traffic is cluster-internal. The operand creates HTTPRoutes for MCP servers
+at runtime (not shown; owned by the operand).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CLIENTS                                                        │
+│                                                                         │
+│  [rhods-operator]                  [User / client]                      │
+│   creates MCPLifecycleOperator/     creates/updates MCPServer           │
+│   default, ConfigMap, env           │                                   │
+│         │                           │                                   │
+│         │ Port: 6443/TCP            │ Port: 6443/TCP                    │
+│         │ Protocol: HTTPS           │ Protocol: HTTPS                   │
+│         │ Encryption: TLS 1.2+      │ Encryption: TLS 1.2+              │
+│         │ Auth: SA token            │ Auth: User token + RBAC           │
+│         ▼                           ▼                                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                               │
+│                                                                         │
+│  [kube-apiserver]  6443/TCP HTTPS TLS 1.2+                              │
+│   ▲         │                                                           │
+│   │         │ Port: 443/TCP → 9443/TCP                                  │
+│   │         │ Protocol: HTTPS (conversion /convert,                     │
+│   │         │   validating /validate-mcp-x-k8s-io-v1-mcpserver)         │
+│   │         │ Encryption: TLS (cert-manager mcplo-webhook-server-cert)  │
+│   │         │ Auth: API server verifies caBundle (cert-manager injected)│
+│   │         │ failurePolicy: Fail — operand outage blocks MCPServer     │
+│   │         │   reads/writes cluster-wide                               │
+│   │         ▼                                                           │
+├───┼─────────────────────────────────────────────────────────────────────┤
+│   │  NAMESPACE: SYSTEM_NAMESPACE (NetworkPolicy, ODH-ADR-Operator-0016) │
+│   │                                                                     │
+│   │  [Module operator: mcp-lifecycle-module-operator-controller-manager]│
+│   │  - SA: mcp-lifecycle-module-operator-controller-manager             │
+│   │  - Image: Dockerfile.konflux (UBI 10 ubi-minimal, UID 65532)        │
+│   │  - Non-root, read-only rootfs, drop ALL                             │
+│   │  - 8081/TCP HTTP  /healthz /readyz  — no auth, ingress from any     │
+│   │  - 8443/TCP HTTPS /metrics — TLS per APIServer profile              │
+│   │      (Intermediate fallback), controller-runtime self-signed cert,  │
+│   │      Bearer → TokenReview + SubjectAccessReview (unconditional);    │
+│   │      ingress only from openshift-monitoring /                       │
+│   │      openshift-user-workload-monitoring; no Service shipped         │
+│   │  - Egress: allow-all                                                │
+│   │                                                                     │
+├───┤ Port: 6443/TCP  HTTPS  TLS 1.2+  Auth: SA token (broad ClusterRole) │
+│   │  (reconcile, SSA, dynamic/discovery clients, leader election)       │
+│   │                                                                     │
+│   │  [Service: mcp-lifecycle-operator-webhook-service]                  │
+│   │  - ClusterIP 443/TCP → 9443   HTTPS  TLS (cert-manager)             │
+│   │                                                                     │
+│   │  [Service: mcp-lifecycle-operator-controller-manager-metrics-service]│
+│   │  - ClusterIP 8443/TCP → 8443  HTTPS  TLS (cert-manager)  Bearer     │
+│   │                                                                     │
+│   │  [Operand: mcp-lifecycle-operator-controller-manager]               │
+│   │  - SA: mcp-lifecycle-operator-controller-manager                    │
+│   │  - Image: quay.io/opendatahub/odh-mcp-lifecycle-operator@sha256:    │
+│   │      20bba022… (overridable via                                     │
+│   │      RELATED_IMAGE_ODH_MCP_LIFECYCLE_OPERATOR_IMAGE)                │
+│   │  - 9443/TCP webhooks, 8443/TCP metrics, 8081/TCP probes             │
+│   │  - Env: TLS_MIN_VERSION, TLS_CIPHER_SUITES, TLS_GROUPS,             │
+│   │      PROPAGATE_TLS_ENV_VARS=true (from APIServer profile)           │
+│   │  - Arg: --network-policy-default-posture=restricted                 │
+│   │  - Ingress NP: 8081, 9443; 8443 only from monitoring namespaces     │
+│   │  - Egress: allow-all (ODH overlay stopgap)                          │
+│   └── Port: 6443/TCP  HTTPS  TLS 1.2+  Auth: SA token                   │
+│                                                                         │
+│  [cert-manager self-signed Issuer: mcp-lifecycle-operator-selfsigned-   │
+│   issuer] → issues mcplo-webhook-server-cert, mcplo-metrics-server-cert │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  MONITORING (openshift-monitoring / openshift-user-workload-monitoring) │
+│                                                                         │
+│  [Prometheus] ── ServiceMonitor ──▶ operand metrics service             │
+│         Port: 8443/TCP  Protocol: HTTPS                                 │
+│         Encryption: TLS (cert-manager CA verified)                      │
+│         Auth: Bearer SA token (metrics-reader)                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACES (tenants)                                              │
+│                                                                         │
+│  [MCPServer workloads] — managed by operand                             │
+│  - deny-by-default ingress NetworkPolicy (restricted posture)           │
+│  - user spec.network.ingressFrom replaces operator self-peer            │
+│  - exposed via Gateway API HTTPRoute + Kuadrant MCPServerRegistration   │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: mcp-lifecycle-module-operator-manager-role
+  (bound to SA mcp-lifecycle-module-operator-controller-manager via
+   ClusterRoleBinding mcp-lifecycle-module-operator-mcp-lifecycle-module-
+   operator-manager-rolebinding — namePrefix doubled)
+  - Must be a superset of the operand ClusterRole (escalation prevention)
+  - "" configmaps, namespaces, serviceaccounts, services: full CRUD
+  - "" pods, secrets: get, list, watch (CLUSTER-WIDE — privilege risk)
+  - rbac.authorization.k8s.io clusterroles, clusterrolebindings, roles,
+    rolebindings: full CRUD (CLUSTER-WIDE — privilege risk)
+  - apiextensions.k8s.io customresourcedefinitions: full CRUD
+  - admissionregistration.k8s.io validatingwebhookconfigurations: full CRUD
+  - apps deployments: full CRUD; daemonsets, statefulsets: read
+  - networking.k8s.io networkpolicies; monitoring.coreos.com servicemonitors;
+    cert-manager.io certificates, issuers; coordination.k8s.io leases:
+    full CRUD
+  - components.platform.opendatahub.io mcplifecycleoperators (+status,
+    finalizers): full CRUD
+  - mcp.x-k8s.io mcpservers, mcpgatewaybindings (+status, finalizers):
+    full CRUD + deletecollection
+  - gateway.networking.k8s.io httproutes, mcp.kuadrant.io
+    mcpserverregistrations: full CRUD; gateways, mcpgatewayextensions: read
+  - config.openshift.io apiservers: get, list, watch
+  - migration.k8s.io storageversionmigrations: create, delete, get
+  - events: create, patch; tokenreviews, subjectaccessreviews: create;
+    nonResourceURL /metrics: get
+- ClusterRole: mcp-lifecycle-operator-manager-role (operand)
+  (bound to SA mcp-lifecycle-operator-controller-manager)
+  - "" configmaps, namespaces, pods, secrets: get, list, watch
+  - "" services; apps deployments; networking.k8s.io networkpolicies:
+    create, get, list, update, watch (+delete on services)
+  - mcp.x-k8s.io mcpservers: get, list, patch, update, watch;
+    mcpgatewaybindings: full CRUD; status/finalizers: update
+  - gateway.networking.k8s.io httproutes, mcp.kuadrant.io
+    mcpserverregistrations: create, delete, get, list, update, watch
+- ClusterRole: mcp-lifecycle-operator-metrics-auth-role — tokenreviews,
+  subjectaccessreviews: create
+- ClusterRole: mcp-lifecycle-operator-metrics-reader — /metrics: get
+- Role: mcp-lifecycle-operator-leader-election-role (SYSTEM_NAMESPACE)
+- Aggregated: mcpserver-admin/editor/viewer roles → admin/edit/view
+
+Service Mesh Configuration:
+- None. No PeerAuthentication or AuthorizationPolicy. Workload-to-workload
+  protection relies on TLS (cert-manager / APIServer profile) and
+  Kubernetes NetworkPolicy (CNI-dependent).
+
+TLS Profile Propagation:
+- Source: OpenShift config.openshift.io/APIServer TLS profile + adherence
+  policy (via odh-platform-utilities/framework/tls)
+- Fallback: Intermediate (non-adhering policy or non-OpenShift)
+- Applied to module :8443 metrics and to operand via TLS_* env vars
+- SecurityProfileWatcher restarts the manager on profile change
+- Transient read failures retry with backoff; non-transient fail closed
+
+Secrets:
+- mcplo-webhook-server-cert (kubernetes.io/tls) - operand webhook serving
+  cert (conversion + validating); cert-manager self-signed Issuer;
+  auto-renewed by cert-manager
+- mcplo-metrics-server-cert (kubernetes.io/tls) - operand metrics serving
+  cert; CA used by ServiceMonitor; cert-manager; auto-renewed
+- Module metrics: controller-runtime self-generated cert (no Secret)
+
+FIPS / Build:
+- GOEXPERIMENT=strictfipsruntime, CGO_ENABLED=1, -tags=strictfipsruntime
+- UBI 10 ubi-minimal runtime (OpenSSL); digest-pinned base images
+- Hermetic Konflux build (gomod + rpm prefetch); rpms.lock.yaml is stale

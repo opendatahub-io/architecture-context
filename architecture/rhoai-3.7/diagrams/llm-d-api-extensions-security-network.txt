@@ -1,0 +1,104 @@
+llm-d-api-extensions — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-api-extensions.md (commit ef39afc)
+Deployment type: in-process vLLM endpoint plugins + worker extension (no own pod,
+Service, Ingress, CRD, RBAC or Secret). Runs inside the host vLLM server pod.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER NETWORK (reachability controlled by deployment, not this repo) │
+│                                                                         │
+│  [llm-d router / inference scheduler]  (expected consumer)              │
+│  [any other client able to reach the vLLM pod port]                     │
+│         │                                                               │
+│         │ Port: 8000/TCP (vLLM default API port; shared listener)       │
+│         │ Protocol: HTTP                                                │
+│         │ Method: GET /plugins/llm-d-server-introspection/              │
+│         │           {config, devices, kv-cache}                         │
+│         │ Encryption: None by default (TLS only if vLLM is started      │
+│         │             with --ssl-keyfile / --ssl-certfile)              │
+│         │ Auth: None implemented by plugin. vLLM --api-key probably     │
+│         │       guards /v1/* only (not verified) → /plugins/* likely    │
+│         │       unauthenticated                                         │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  vLLM SERVER POD (host vLLM image; package installed via pip)           │
+│                                                                         │
+│  [vLLM OpenAI-compatible API Server (uvicorn / FastAPI)]                │
+│  - Plugins loaded only if named in VLLM_PLUGINS                         │
+│  - Entry point group: vllm.endpoint_plugins                             │
+│         │                                                               │
+│         │ in-process route dispatch                                     │
+│         ▼                                                               │
+│  [ServerConfigPlugin]   [ServerDevicesPlugin]   [ServerKVCachePlugin]   │
+│  - render-server OK     - ENGINE_TASKS only     - ENGINE_TASKS only     │
+│  - reads VllmConfig,    - 503 w/o engine or     - 503 w/o engine        │
+│    vllm.envs              worker extension      - reads cache_config,   │
+│                                                   get_kv_cache_group_   │
+│                                                   metadata (optional)   │
+│         │                         │                                     │
+│         │ in-memory               │ Startup only:                       │
+│         ▼                         │ Protocol: vLLM collective_rpc       │
+│  [app.state cache]                │           (internal IPC)            │
+│  - responses computed once        │ Encryption: None (in-pod)           │
+│    at init_state                  │ Auth: None                          │
+│  - request handlers never         ▼                                     │
+│    touch the engine        [vLLM Engine Workers, one per rank]          │
+│                            - DeviceInfoWorkerExtension                  │
+│                              (--worker-extension-cls)                   │
+│                            - reads current_platform (CUDA/ROCm/...)     │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EGRESS                                                                 │
+│                                                                         │
+│  None. No outbound network calls. All data comes from in-process vLLM   │
+│  objects and vLLM-internal collective_rpc.                              │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Endpoint Status Semantics:
+- 200: cached response (fields may be null = "not available from this vLLM")
+- 503: init_state failed (guarded_init_state), no engine client, or
+       devices worker extension missing
+- 500: state never initialized
+
+Information Disclosed (read-only, server-wide, not tenant-scoped):
+- Model identity, dtype, quantization, max_model_len, scheduler limits
+- Tensor/pipeline/data parallelism
+- GPU model name, total memory, compute capability, compute units per rank
+- KV cache size (tokens), max_concurrency, GPU/CPU block counts, groups
+- KV connector type, engine_id, KV port
+- NIXL side-channel host/port (VLLM_NIXL_SIDE_CHANNEL_HOST/PORT) when
+  kv_connector == "NixlConnector"
+- kv_connector_extra_config: keys shown, values redacted by default
+  (opt-out: LLM_D_INTROSPECTION_EXPOSE_KV_EXTRA_CONFIG=1)
+
+RBAC Summary:
+- None. No ClusterRoles, Roles, Bindings or ServiceAccounts in repo.
+- No Kubernetes API calls made by the package.
+
+Service Mesh Configuration:
+- None defined. No PeerAuthentication or AuthorizationPolicy in repo.
+
+Network Policy:
+- None defined. Access to /plugins/* must be restricted by the deploying
+  stack (llm-d / KServe manifests, NetworkPolicy, gateway or sidecar).
+
+Secrets:
+- No Kubernetes Secrets consumed.
+- kv_connector_extra_config may carry operator-supplied credentials;
+  values are redacted in responses unless the opt-out env var is set.
+
+Crypto / FIPS:
+- Pure Python; no crypto libraries imported; no TLS handling of its own.
+- FIPS posture fully inherited from the host vLLM image.
+
+Supply Chain:
+- Unpinned deps (vllm, fastapi, pydantic>=2); no lock file.
+- No Dockerfile, Konflux pipeline or hermetic build inputs on this branch.
+- Dependabot: weekly pip + GitHub Actions updates.
+
+Key Risks:
+1. Unauthenticated reconnaissance: any client that can reach port 8000 can
+   read model/hardware/KV-transfer topology details.
+2. Setting LLM_D_INTROSPECTION_EXPOSE_KV_EXTRA_CONFIG=1 may leak connector
+   credentials.
+3. Responses are startup snapshots; runtime changes (e.g. LoRA adapters
+   loaded later) are not reflected.

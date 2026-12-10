@@ -1,0 +1,125 @@
+NeMo Guardrails (odh-trustyai-nemo-guardrails-server) - Security Network Diagram
+Source: architecture/rhoai-3.7/NeMo-Guardrails.md (branch rhoai-3.7, commit 4c8b314)
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / CALLERS (Untrusted unless the platform adds auth)           │
+│                                                                         │
+│  [Client application / TrustyAI guardrails tooling]                     │
+│         │                                                               │
+│         │ Port: 443/TCP (only if fronted by a Route/Gateway)            │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS at the platform edge (not defined in repo)    │
+│         │ Auth: whatever the operator's edge enforces (none in repo)    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  PLATFORM EDGE (operator responsibility - NOT defined in this repo)     │
+│                                                                         │
+│  [Route / Gateway / auth proxy / NetworkPolicy]                         │
+│  - No Ingress, Route, Service or NetworkPolicy manifests in repo        │
+│         │                                                               │
+│         │ Port: 8000/TCP                                                │
+│         │ Protocol: HTTP (SSE for streaming)                            │
+│         │ Encryption: NONE at app (uvicorn started without TLS)         │
+│         │ Auth: NONE at app; caller Authorization header passed through │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  GUARDRAILS POD (user namespace, one instance per guardrails config)    │
+│                                                                         │
+│  [nemoguardrails server]  (FastAPI / uvicorn, binds 0.0.0.0:8000)       │
+│  - Image: quay.io/rhoai/odh-trustyai-nemo-guardrails-server-rhel9       │
+│  - User: UID 1001, group 0 (OpenShift restricted-v2 compatible)         │
+│  - Service: operator-defined, ClusterIP expected, 8000 -> 8000          │
+│  - Endpoints: POST /v1/chat/completions, POST /v1/checks,               │
+│               POST /v1/guardrail/checks (deprecated, Sunset 2027-02-01),│
+│               GET /v1/models, /v1/rails/configs, /v1/challenges,        │
+│               /v1/health, /healthz, /                                   │
+│  - Offline: HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1, DO_NOT_TRACK=1    │
+│  - Local detectors in-process: Presidio/spaCy, YARA, classifiers        │
+│                                                                         │
+│  [Metrics exporter] (opt-in, NEMO_GUARDRAILS_SERVER_METRICS_EXPORTER)   │
+│  - Port: 9464/TCP  Protocol: HTTP  Encryption: None  Auth: None         │
+│         ▲                                                               │
+│         │ [Prometheus] scrape GET /metrics                              │
+│                                                                         │
+│         │ (egress from server)                                          │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  IN-CLUSTER SERVICES                                                    │
+│                                                                         │
+│  [KServe / vLLM main or task LLM]                                       │
+│  - Port: service port (configured via MAIN_MODEL_BASE_URL / config)     │
+│  - Protocol: HTTP or HTTPS (OpenAI-compatible REST)                     │
+│  - Encryption: TLS when HTTPS (system trust store)                      │
+│  - Auth: API key env var or forwarded caller Bearer token               │
+│                                                                         │
+│  [OTLP collector] (opt-in, OTEL_EXPORTER_OTLP_ENDPOINT)                 │
+│  - Port: configured  Protocol: gRPC/HTTP  Encryption/Auth: configured   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                      │
+│                                                                         │
+│  [OpenAI / Azure OpenAI]                                                │
+│  - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS (library defaults)   │
+│  - Auth: OPENAI_API_KEY / AZURE_OPENAI_API_KEY                          │
+│                                                                         │
+│  [Remote HF classifier / content-safety endpoints]                      │
+│  - Port: configured  Protocol: HTTPS                                    │
+│  - Encryption: TLS; optional custom CA bundle and mTLS client cert      │
+│  - RISK: verify_ssl: false disables certificate verification            │
+│                                                                         │
+│  [Open-source third-party rails: F5, Zscaler AI Guard, Polygraf,        │
+│   Guardrails AI, GCP NL API]  (only if enabled in rails config)         │
+│  - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS                      │
+│  - Auth: vendor API keys (F5_GUARDRAILS_API_KEY, AIGUARD_API_KEY, ...)  │
+│                                                                         │
+│  [DISABLED] events.telemetry.data.nvidia.com:443 (DO_NOT_TRACK=1)       │
+│  [DISABLED] Hugging Face Hub:443 (HF_HUB_OFFLINE=1, models baked in)    │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. The repo ships no ClusterRoles, Roles, RoleBindings or
+  ServiceAccounts. The server makes no Kubernetes API calls.
+- The pod ServiceAccount is created by the deploying operator (TrustyAI
+  Service Operator, inferred) and needs no API permissions.
+
+Authentication & Authorization:
+- All main-server endpoints (8000/TCP): NO authentication in the
+  application. Must be enforced externally (auth proxy / Gateway /
+  NetworkPolicy). Any caller that reaches port 8000 can use every config
+  and consume LLM quota. config_id is NOT an authorization boundary.
+- /v1/models and /v1/chat/completions: the caller's Authorization header
+  is forwarded to the upstream LLM provider (credential pass-through).
+- CORS: off by default. When NEMO_GUARDRAILS_SERVER_ENABLE_CORS=true, the
+  default origins are "*" with allow_credentials=True (permissive;
+  override NEMO_GUARDRAILS_SERVER_ALLOWED_ORIGINS).
+- Legacy /v1/guardrail/checks returns Deprecation, Sunset: 2027-02-01 and
+  Link headers.
+
+Service Mesh Configuration:
+- None defined in repo (no PeerAuthentication / AuthorizationPolicy).
+
+Secrets:
+- OPENAI_API_KEY / provider *_API_KEY (env var) - main/task LLM
+  credentials, provisioned by deployer, no auto-rotation
+- AZURE_OPENAI_API_KEY (env var) - Azure OpenAI LLM/embeddings, deployer,
+  no auto-rotation
+- F5_GUARDRAILS_API_KEY, AIGUARD_API_KEY, POLYGRAF_API_KEY, PAI_API_KEY,
+  CLEANLAB_API_KEY, ... (env var) - third-party rails, deployer, no
+  auto-rotation (closed-source vendor rails removed by opensource profile)
+- hf_classifier client_cert / client_key / ca_cert (mounted files) - mTLS
+  to remote classifiers, deployer, no auto-rotation
+
+Crypto / FIPS Notes:
+- No server-side TLS. Client TLS uses Python ssl -> system OpenSSL (AIPCC
+  RHEL 9.8 base); no custom cipher or minimum-version settings.
+- uv (bundled non-OpenSSL crypto) uninstalled from build and runtime
+  stages (RHOAIENG-97373).
+- Optional MD5 embeddings-cache key generator (default sha256); utils.py
+  MD5 use falls back to SHA-256 when MD5 is unavailable (FIPS mode).
+- Rust relay plugin (rustls with ring / aws-lc-rs) is NOT in the image.
+
+Not started by the RHOAI entrypoint (installed or present in repo only):
+- Hooks server /v1/hooks/* (CLI port), experimental guarded proxy with
+  catch-all /{path:path} passthrough, Actions server (8001), AlignScore
+  (5000), jailbreak detection (1337, rail filtered out), mock LLM.
+  Hooks and experimental code remain in the venv and can be started by
+  overriding the container command.

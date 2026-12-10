@@ -1,0 +1,164 @@
+odh-observability — Security Network Diagram (RHOAI 3.7, commit 5052e2d)
+Source: architecture/rhoai-3.7/odh-observability.md
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User / API client]                                                         │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (edge of OpenShift router)                         │
+│         │ Auth: Bearer token                                                 │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                  │
+│                                                                              │
+│  Routes (all reencrypt, insecure → Redirect, hosts cluster-generated):       │
+│  - data-science-prometheus-route          → namespace proxy :8443            │
+│  - data-science-thanos-querier-route      → thanos proxy :8443 (dest CA =    │
+│                                             service CA)                      │
+│  - data-science-prometheus-cluster-proxy  → cluster proxy :8443              │
+│  - data-science-alertmanager-route        → alertmanager proxy :8443         │
+│  - data-science-tempo-route               → Tempo                            │
+│  (No Gateway API HTTPRoutes. Only :8443 is published; admin :8444 is not.)   │
+│         │ Port: 8443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS reencrypt (service-CA serving cert)                │
+│         │ Auth: Bearer token (forwarded)                                     │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING NAMESPACE (e.g. redhat-ods-monitoring) — Trusted, NetworkPolicy  │
+│                                                                              │
+│  [Proxy pod: data-science-thanos-querier-proxy]                              │
+│   (TLS min version / ciphers / curves from APIServer TLS profile;            │
+│    X25519 & X25519MLKEM768 removed in FIPS mode; fail-closed if unknown)     │
+│                                                                              │
+│   kube-rbac-proxy :8443  ──HTTPS 6443──▶ [Kubernetes API]                   │
+│     │  TokenReview + SAR metrics.k8s.io/pods get per URL `namespace`         │
+│     │  SA: proxy SA (system:auth-delegator, cluster-monitoring-view)         │
+│     │ Port: 127.0.0.1:9092/TCP, HTTP, plaintext (in-pod), no auth            │
+│     ▼                                                                        │
+│   method-gate :9092 (operator image, `/manager method-gate`)                 │
+│     │  Allows GET/HEAD; Thanos lane also read-only form POST on              │
+│     │  /api/v1/{query,query_range,query_exemplars,series,labels};            │
+│     │  rejects body `namespace` (prevents URL-only SAR bypass)               │
+│     │ Port: 127.0.0.1:9091/TCP, HTTP, plaintext (in-pod)                     │
+│     ▼                                                                        │
+│   prom-label-proxy :9091 — injects namespace matcher into PromQL            │
+│     │ Port: 10902/TCP, HTTP(S) per COO config, Auth: proxy SA                │
+│     ▼                                                                        │
+│   [Thanos Querier :10902] ──▶ [Data Science Prometheus :9090 TLS]            │
+│                                                                              │
+│   Admin lane: kube-rbac-proxy-admin :8444 (SAR monitoring.coreos.com/        │
+│     prometheuses/api get, name k8s) → method-gate-admin :9093 → Thanos       │
+│     :10902. NetworkPolicy: reachable only from Perses pods.                  │
+│                                                                              │
+│  Other proxies (same pattern): prometheus-namespace-proxy (kube-rbac-proxy   │
+│  + method-gate + prom-label-proxy), prometheus-cluster-proxy (kube-rbac-     │
+│  proxy), alertmanager-proxy (kube-rbac-proxy + method-gate).                 │
+│                                                                              │
+│  [Korrel8r] :8443/TCP HTTPS, Bearer w/ TokenReview delegation,               │
+│   reads metrics/traces/logs stores with caller RBAC                          │
+│                                                                              │
+│  [data-science-collector] (shared, multi-tenant)                             │
+│   - OTLP ingress 4317/TCP gRPC, 4318/TCP HTTP, TLS service-CA                │
+│   - Exporters 8889/8890/8891 TLS service-CA (Prometheus pods only)           │
+│   - Egress → TargetAllocator 443/TCP (→8080) mTLS (cert-manager)             │
+│  [TargetAllocator] HIGH PRIVILEGE: Secret get/list/watch Role in every       │
+│   allowed namespace; selects labeled monitors cluster-wide;                  │
+│   denyFSAccessThroughSMs enabled                                             │
+│  [data-science-usage-logs collector] → LokiStack / remote exporters          │
+└──────────────────────────────────────────────────────────────────────────────┘
+        ▲ OTLP 4317/4318 TLS service-CA
+        │ Auth: NetworkPolicy only (no token)
+┌───────┴──────────────────────────────────────────────────────────────────────┐
+│  TENANT NAMESPACES (enrolled: label monitoring.opendatahub.io/otlp=true)     │
+│  [KServe inference / scheduler pods]                                         │
+│  - Enrollment label guarded by ValidatingAdmissionPolicy (needs update on    │
+│    `monitorings`). Pod labels can be copied inside an enrolled namespace →   │
+│    enrollment = trust the whole namespace. Pre-policy labels need audit.     │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  OPERATOR NAMESPACE (opendatahub-operator-system / redhat-ods-operator)      │
+│                                                                              │
+│  [odh-observability manager]  SA: <fullname>                                 │
+│  - :8443/TCP /metrics  HTTPS (service-CA)  Bearer + TokenReview/SAR          │
+│      NetworkPolicy: ingress from monitoring namespace only                   │
+│  - :8081/TCP /healthz /readyz  HTTP  no auth  (NetworkPolicy: all sources)   │
+│  - :9443/TCP /mutate-prometheus-monitors  HTTPS (cert-manager; cluster TLS   │
+│      profile or Strict-Intermediate stand-in, odh_observability_webhook_     │
+│      tls_degraded gauge)  Auth: kube-apiserver admission                     │
+│      NetworkPolicy ipBlock webhookIngressCIDRs (172.30.0.0/16,               │
+│      10.128.0.0/14, 10.0.0.0/16 — override for other machine CIDRs)          │
+│      failurePolicy: Fail (default)                                           │
+│         │                                                                    │
+│         │ Port: 6443/TCP, HTTPS, TLS 1.2+, Auth: SA token                    │
+│         ▼                                                                    │
+│  [Kubernetes API Server] — watch, SSA apply, GC, TokenReview/SAR,            │
+│   APIServer TLS profile, FIPS detection (direct reads, uncached)             │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER SERVICES / EXTERNAL EGRESS (from collectors / Tempo)                │
+│                                                                              │
+│  [OpenShift Monitoring Prometheus k8s] 9091/TCP HTTPS TLS                    │
+│   Auth: collector SA token (prometheuses/api get) — federation; RBAC cannot  │
+│   restrict to /federate only                                                 │
+│  [DCGM exporter, nvidia-gpu-operator] 9400/TCP HTTP (HTTPS with              │
+│   builtinDCGMTLS), no auth                                                   │
+│  [Tempo S3/GCS backend] 443/TCP HTTPS TLS, Secret credentials                │
+│  [Custom OTel exporters] user-defined port, OTLP/HTTPS or remote-write,      │
+│   TLS enforced for non-local endpoints, user Secrets                         │
+│  [MLflow experiments] trace export (ClusterRole experiments update)          │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: <fullname>-manager (bound to SA <fullname>)
+  - services.platform.opendatahub.io: monitorings (+status, finalizers) — full / get, update, patch
+  - monitoring.rhobs: monitoringstacks, thanosqueriers, servicemonitors, podmonitors, prometheusrules — full CRUD
+  - monitoring.coreos.com: podmonitors, servicemonitors (*); prometheuses/api (get, create, update); scrapeconfigs, probes (read)
+  - tempo.grafana.com, opentelemetry.io, loki.grafana.com, observability.openshift.io, perses.dev — full CRUD
+  - rbac.authorization.k8s.io: roles, rolebindings, clusterroles, clusterrolebindings — get, list, watch, create; update/patch/delete name-restricted
+  - core: configmaps, secrets, services, serviceaccounts — full CRUD
+  - core: namespaces, nodes, nodes/metrics, endpoints, pods, pods/log, events — get, list, watch
+  - apps, batch, networking.k8s.io, route.openshift.io, admissionregistration.k8s.io: deployments, replicasets, jobs, networkpolicies, routes, routes/custom-host, validatingadmissionpolicies(+bindings) — full CRUD
+  - authentication.k8s.io tokenreviews / authorization.k8s.io subjectaccessreviews — create
+  - operators.coreos.com, olm.operatorframework.io, apiextensions.k8s.io: operatorconditions, CSVs, clusterextensions, CRDs — get, list, watch
+  - serving.kserve.io: inferenceservices, llminferenceservices — get, list, watch
+  - logging.openshift.io, observability.openshift.io: logs — collect
+- Proxy SAs: cluster-monitoring-view + system:auth-delegator (namespace, thanos, cluster, alertmanager proxies; Korrel8r auth-delegator)
+- data-science-collector-collector: generate-processors-role, generate-processors-cluster-prometheus-reader (prometheuses/api get), mlflow-trace-export (experiments update), tempo-trace-export (create)
+- TargetAllocator SA: generate-processors-role, generate-processors-targetallocator-role (incl. nonResourceURLs /api, /apis, /metrics), and per-namespace Role data-science-collector-targetallocator-secrets (secrets get, list, watch)
+- Korrel8r SA: {korrel8r}-query (core workloads, pods/log, events, Loki application logs, Tempo traces — read)
+- usage-logs collector SA: {usage-logs}-processor
+- ClusterLogForwarder SA: collect-application-logs, cluster-logging-write-application-logs (monitoring ns)
+- data-science-application-logs-view: loki.grafana.com application get, aggregated into admin/edit/view
+
+Admission Controls:
+- MutatingWebhookConfiguration: podmonitor-injector.opendatahub.io, servicemonitor-injector.opendatahub.io
+  (monitoring.coreos.com/v1 + monitoring.rhobs/v1, CREATE/UPDATE, failurePolicy Fail)
+- ValidatingAdmissionPolicy: guards namespace label monitoring.opendatahub.io/otlp (requires update on monitorings)
+
+Service Mesh Configuration:
+- None. Isolation via NetworkPolicy, kube-rbac-proxy, and service-CA / cert-manager TLS.
+
+Secrets:
+- <fullname>-webhook-cert (kubernetes.io/tls) - webhook serving cert, cert-manager self-signed Issuer, auto-rotate
+- <fullname>-metrics-tls (kubernetes.io/tls) - operator metrics TLS, service-CA, auto-rotate
+- data-science-*-proxy-tls (kubernetes.io/tls) - proxy serving certs, service-CA, auto-rotate
+- data-science-collector-tls / -monitoring-tls (kubernetes.io/tls) - collector OTLP/exporter TLS, service-CA
+- prometheus-operated-tls (kubernetes.io/tls) - Prometheus web TLS, service-CA
+- data-science-prometheus-cluster-proxy-kube-rbac-proxy (Opaque) - kube-rbac-proxy config, controller template, no rotation
+- TargetAllocator CA/serving/client certs (kubernetes.io/tls) - mTLS, cert-manager, auto-rotate
+- User secrets (Tempo S3/GCS, Loki object storage, exporter credentials, DCGM CA) (Opaque) - administrator, no rotation
+
+FIPS:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime -tags strictfipsruntime, dynamic linking, UBI 10 OpenSSL
+- Runtime: no InsecureSkipVerify; non-FIPS curves filtered in FIPS mode
+
+Key Risks:
+- Webhook failurePolicy Fail: operator outage blocks ServiceMonitor/PodMonitor writes in opted-in namespaces (canary probe + alert)
+- Webhook ingress CIDR defaults may not match cluster machine network
+- TargetAllocator Secret read across all allowed namespaces
+- Shared collector/Prometheus: no per-tenant compute isolation; tenant isolation depends on label rewriting

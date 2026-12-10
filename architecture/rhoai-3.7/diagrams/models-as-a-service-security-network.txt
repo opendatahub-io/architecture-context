@@ -1,0 +1,174 @@
+MODELS-AS-A-SERVICE (MaaS) - SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/models-as-a-service.md (commit b023251, release v0.1.1)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Client / SDK / curl]                       [Admin: oc / kubectl]           │
+│         │                                            │                       │
+│         │ Port: 443/TCP                              │ Port: 6443/TCP        │
+│         │ Protocol: HTTPS                            │ Protocol: HTTPS       │
+│         │ Encryption: TLS (OpenShift cluster         │ Encryption: TLS 1.2+  │
+│         │   TLS profile, default min 1.2)            │ Auth: User RBAC       │
+│         │ Auth: Bearer sk-oai-* API key, OpenShift   │   (MaaS CRs validated │
+│         │   token (TokenReview), or tenant OIDC JWT  │   by webhooks)        │
+│         ▼                                            ▼                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (DMZ) - namespace openshift-ingress                                 │
+│                                                                              │
+│  [maas-default-gateway]  Gateway API, GatewayClass openshift-default (Istio) │
+│  - Host: maas.${CLUSTER_DOMAIN}, 443/TCP HTTPS, TLS terminate (${CERT_NAME}) │
+│  - TokenRateLimitPolicy gateway-default-deny: limit 0 for non-MaaS paths     │
+│  - Per-tenant Gateways (AITenant, Tech Preview): 443/TCP HTTPS, terminate    │
+│  - Envoy filter chain on each request:                                       │
+│      1. ext_proc pre-auth  ──► [payload-processing (IPP)]                    │
+│                                 Port: 9004/TCP  Protocol: gRPC (HTTP/2)      │
+│                                 Encryption: TLS SIMPLE, insecureSkipVerify   │
+│                                 Auth: none (in-mesh gateway client)          │
+│                                 failure_mode_allow: true (FAIL-OPEN), 300s   │
+│                                 Extracts X-Gateway-Model-Name from body      │
+│      2. Kuadrant Wasm auth ──► [Authorino]  (gRPC ext_authz, in-mesh)        │
+│      3. rate limit         ──► [Limitador]  (gRPC, in-mesh)                  │
+│      4. ext_proc post-auth ──► [payload-processing]  (API translation)       │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  KUADRANT (kuadrant-system / openshift-operators / rh-connectivity-link)     │
+│         │                                                                    │
+│  [Authorino]  AuthPolicy maas-api-auth-policy + per-model AuthPolicies       │
+│  - sk-oai-* keys: HTTP metadata callback ─────────────────────┐              │
+│  - Other bearer tokens: TokenReview ──► kube-apiserver 6443   │              │
+│    audiences https://kubernetes.default.svc,                  │              │
+│    maas-default-gateway-sa                                    │              │
+│  - Denies client-supplied x-maas-* headers                    │              │
+│  - Denies API keys managing API keys (deny-api-key-management)│              │
+│  - Injects X-MaaS-Username, X-MaaS-Group, X-MaaS-Subscription │              │
+│  [Limitador]  TokenRateLimitPolicy per MaaSSubscription        │              │
+│         │                                                     │              │
+│         │ Port: 8443/TCP  Protocol: HTTPS                     │ 8443/TCP     │
+│         │ Encryption: TLS SIMPLE via DestinationRule,         │ HTTPS TLS    │
+│         │   insecureSkipVerify: true (RHOAIENG-61070)         │ Auth: NONE   │
+│         │ Auth: trusted X-MaaS-* identity headers             │ at app layer │
+│         ▼                                                     ▼ (NetworkPol) │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (opendatahub default tenant / ai-tenant-{name})            │
+│                                                                              │
+│  [maas-api]  (one Deployment per tenant)                                     │
+│  - ServiceAccount: maas-api   Image: rhoai/odh-maas-api-rhel10               │
+│  - 8443/TCP HTTPS (service-ca maas-api-serving-cert; 8080/TCP HTTP in base)  │
+│  - 9090/TCP metrics HTTPS (maas-api-metrics-tls), k8s authn/authz            │
+│  - Public (via maas-api-route): /v1/models, /v1/me, /v1/subscriptions,       │
+│      /v1/api-keys*, /maas-api/health  (strict = trusted headers required)    │
+│  - /v1/tenants: TokenReview + SAR, rejects trusted headers                   │
+│  - /internal/v1/api-keys/validate, /internal/v1/subscriptions/select:        │
+│      NO app auth; protected only by NetworkPolicy maas-authorino-allow       │
+│      (Authorino pods only); not routed by HTTPRoute                          │
+│  - /internal/v1/api-keys/cleanup, /internal/v1/tenants/...: TokenReview,     │
+│      must be SA maas-api-cleanup                                             │
+│  - /health/database: no auth, not routed                                     │
+│                                                                              │
+│  [maas-api-key-cleanup CronJob]  every 15 min, ubi9/ubi-minimal:9.7          │
+│      ──► maas-api 8443/TCP HTTPS (8080 base), Bearer SA token (TokenReview)  │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE (opendatahub / RHOAI: redhat-ods-applications)                │
+│         │                                                                    │
+│  [maas-controller]   SA maas-controller   Image rhoai/odh-maas-controller-rhel10
+│  - 8443/TCP metrics HTTPS (maas-controller-metrics-tls), TokenReview + SAR   │
+│  - 9443/TCP webhooks (Service 443), TLS maas-controller-webhook-cert,        │
+│      called by kube-apiserver, failurePolicy Fail                            │
+│  - 8081/TCP /healthz /readyz HTTP, no auth                                   │
+│  - ──► kube-apiserver 6443/TCP HTTPS TLS 1.2+ (SA token)                     │
+│  - ──► OIDC issuers 443/TCP HTTPS (discovery probe, no auth)                 │
+│  - HIGH TRUST: can create ClusterRoles/ClusterRoleBindings (escalation path) │
+│                                                                              │
+│  [maas-discovery] (optional, disabled by default)  SA maas-discovery         │
+│  - 8443/TCP HTTPS (maas-discovery-tls), /v1/tenants TokenReview + SAR        │
+│    (cached 30s positive / 2s negative); /healthz /readyz no auth             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MODEL BACKENDS                                                              │
+│                                                                              │
+│  [KServe LLMInferenceService]  8000/TCP HTTP (in-mesh) from gateway          │
+│  [External LLM providers]      443/TCP HTTPS TLS, via Istio ServiceEntry;    │
+│      client credential stripped, provider credential injected from Secret    │
+│      (ExternalProvider credentialRef)                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [PostgreSQL] (customer-provided, shared across tenants)                     │
+│  - Port 5432/TCP (from DB_CONNECTION_URL), PostgreSQL wire protocol          │
+│  - Encryption: per URL sslmode - NOT enforced in code                        │
+│  - Auth: credentials in Secret maas-db-config                                │
+│  - Isolation: application filter on `tenant` column                          │
+│  [LokiStack gateway]   8080/TCP HTTPS, custom CA, Bearer LOKI_READ_TOKEN     │
+│  [OTel collector]      data-science-collector-collector.opendatahub.svc:4317 │
+│                        OTLP/gRPC PLAINTEXT (from payload-processing)         │
+│  [DNS openshift-dns]   53, 5353 UDP/TCP (maas-api egress policy)             │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: maas-controller-role  (SA opendatahub/maas-controller)  ** very broad **
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings
+      create, delete, get, list, patch, watch (update on roles)
+  - apps/autoscaling/batch: deployments, HPAs, cronjobs, jobs - create/delete/get/list/patch/(update)/watch
+  - core: configmaps, services (CRUD); serviceaccounts, namespaces (create/get/list/patch/watch);
+      secrets, pods, endpoints (get, list, watch)
+  - gateway.networking.k8s.io: httproutes (CRUD), gateways (read)
+  - kuadrant.io: authpolicies, tokenratelimitpolicies, ratelimitpolicies (CRUD)
+  - networking.istio.io: envoyfilters, destinationrules, serviceentries (CRUD)
+  - networking.k8s.io: networkpolicies (CRUD)
+  - maas.opendatahub.io: all MaaS CRs (+status, finalizers)
+  - inference.opendatahub.io: externalmodels, externalproviders
+  - serving.kserve.io llminferenceservices (read); llm-d.ai inferenceobjectives (CRUD)
+  - tokenreviews, subjectaccessreviews: create
+  - observability: servicemonitors, podmonitors, opentelemetrycollectors, persesdashboards, telemetries
+  - security.openshift.io SCC nonroot-v2: use
+- ClusterRole: maas-controller-cluster-config-role - configs (default) mutate
+- ClusterRole: maas-controller-ocp-role - config.openshift.io apiservers, authentications (read)
+- Role (infra ns): maas-controller-secret-migrate - create secrets, get maas-db-config
+- ClusterRole: maas-api - secrets (maas-db-config only, get); tokenreviews/SARs create;
+    MaaS CRs + aiguardrails (read); gateways (get); services, apiservers (read); routes (list)
+- ClusterRole: maas-discovery - apiservers, maasauthpolicies, maassubscriptions (read);
+    tokenreviews/SARs create; Roles in ai-tenants and openshift-ingress
+- ClusterRole: payload-processing-reader (SA openshift-ingress/payload-processing)
+  - core secrets: get, list, watch CLUSTER-WIDE  ** risk **
+  - services, httproutes, serviceentries, destinationrules: create/update/delete
+- User roles: maas-owner-role (full CRUD), maas-viewer-role (read) on maasmodelrefs,
+    externalmodels, externalproviders
+
+Gateway / Mesh Configuration:
+- AuthPolicy maas-api-auth-policy (on maas-api-route): API key callback or TokenReview;
+    rule deny-client-identity-headers; rule deny-api-key-management; /maas-api/health exempt
+- Per-model AuthPolicy (from MaaSAuthPolicy) + TokenRateLimitPolicy (from MaaSSubscription)
+- TokenRateLimitPolicy gateway-default-deny: 0 requests for any non-MaaS path
+- EnvoyFilter (payload-processing): two ext_proc filters around Kuadrant Wasm,
+    failure_mode_allow: true, 300s timeout, coupled to HTTPRoute rule indices
+- DestinationRules: tls.mode SIMPLE + insecureSkipVerify: true for maas-api and
+    payload-processing (encrypted, backend identity NOT verified)
+- NetworkPolicies: maas-authorino-allow (Authorino -> maas-api), maas-api egress,
+    cleanup, TLS-overlay gateway/namespace policies. Egress allow-all unless
+    networkPolicyEgressRules configured.
+
+Secrets:
+- maas-db-config (Opaque) - DB_CONNECTION_URL; admin-provisioned; migrated to infra ns; no rotation
+- maas-api-serving-cert (kubernetes.io/tls) - maas-api HTTPS; service-ca; auto-rotate
+- maas-api-metrics-tls (kubernetes.io/tls) - maas-api metrics; service-ca; auto-rotate
+- maas-controller-webhook-cert (kubernetes.io/tls) - webhooks; service-ca / cert-manager (xKS); auto-rotate
+- maas-controller-metrics-tls (kubernetes.io/tls) - controller metrics; service-ca / cert-manager; auto-rotate
+- maas-discovery-tls (kubernetes.io/tls) - discovery HTTPS; service-ca; auto-rotate
+- usage-logs-loki (Opaque) - LOKI_READ_TOKEN, LOKI_READ_CA; controller/observability; rotation unknown
+- ExternalProvider credentialRef Secrets (Opaque) - external LLM API keys; tenant admin; no rotation
+- Gateway cert ${CERT_NAME} (kubernetes.io/tls) - maas-default-gateway TLS; cluster admin; rotation unknown
+
+Crypto / FIPS:
+- All images: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, ubi10/ubi-minimal:10.2 (OpenSSL)
+- TLS min version + ciphers from OpenShift APIServer TLS profile (fallback min TLS 1.2)
+- API keys: 96-bit key_id + 256-bit secret (crypto/rand); stored SHA-256(key_id||0x00||secret);
+    constant-time compare. Not a slow KDF (acceptable for 256-bit random secrets).
+
+Key Risks:
+1. insecureSkipVerify on gateway -> maas-api and gateway -> payload-processing hops
+2. Internal Authorino callbacks unauthenticated; NetworkPolicy enforcement is a hard dependency
+3. maas-controller can create RBAC objects (effective privilege escalation path)
+4. payload-processing SA reads all Secrets cluster-wide
+5. Shared PostgreSQL across tenants with application-only row filtering; PG TLS not enforced
+6. IPP fail-open; OTLP export plaintext; cleanup CronJob image not digest-pinned

@@ -1,0 +1,174 @@
+rhai-db-operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/rhai-db-operator.md
+Image: quay.io/rhoai/odh-db-operator-rhel9 (commit 1ff407a, branch rhoai-3.7)
+
+No Routes, Ingresses, Gateways or HTTPRoutes. Every surface is cluster-internal.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [Kubernetes API Server]                                                     │
+│  - Port: 6443/TCP  HTTPS  TLS 1.2+                                           │
+│  - Reached by: rhods-operator, rhai-db-operator, cert-manager, claim         │
+│    creators (User/SA token + RBAC)                                           │
+│         ▲                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: ServiceAccount token (odh-db-operator-operator)              │
+│         │ Purpose: watches, CRUD, CRD install, leader election,              │
+│         │          TokenReview/SubjectAccessReview                           │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  MONITORING NAMESPACES                                                       │
+│                                                                              │
+│  [Prometheus / data-science-collector]                                       │
+│  - SA: data-science-collector-collector (ns opendatahub)                     │
+│         │                                                                    │
+│         │ Port: 8443/TCP (Service odh-db-operator-metrics-service)           │
+│         │ Protocol: HTTPS  GET /metrics                                      │
+│         │ Encryption: TLS (service-ca metrics-server-cert; Go defaults,      │
+│         │             min TLS 1.2; self-signed localhost fallback if the     │
+│         │             Secret is missing)                                     │
+│         │ Auth: Bearer token → TokenReview + SubjectAccessReview             │
+│         │       (needs get on /metrics via metrics-reader)                   │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: odh-db-operator-system                                  │
+│  (operator NetworkPolicy: ingress 8443 from monitoring namespaces,           │
+│   9443 from host network; egress unrestricted per ODH-ADR-Operator-0016)     │
+│                                                                              │
+│  [rhai-db-operator]  Deployment odh-db-operator-operator, 1 replica          │
+│  - ServiceAccount: odh-db-operator-operator                                  │
+│  - 8443/TCP HTTPS  /metrics (authn/authz filter)                             │
+│  - 8081/TCP HTTP   /healthz, /readyz (no auth, kubelet)                      │
+│  - 9443/TCP HTTPS  webhook server (cert-manager webhook-server-cert)         │
+│                    Service odh-db-operator-webhook-service 443→9443          │
+│                    ⚠ no admission/conversion handlers registered             │
+│  - Secrets read uncached; informer limited to operator-labelled Secrets      │
+│  - pgx trace logging redacts passwords                                       │
+│         │                                                                    │
+│         │ Port: 5432/TCP                                                     │
+│         │ Protocol: PostgreSQL wire (pgx)                                    │
+│         │ Encryption: TLS verify-full when TLS configured, else disable      │
+│         │ Auth: Password (generated Internal admin Secret)                   │
+│         │ Purpose: health/version checks; CREATE ROLE/DATABASE/SCHEMA,       │
+│         │          GRANT, CREATE EXTENSION vector                            │
+│         ▼                                                                    │
+│  [Internal PostgreSQL: <provider> (default rhai-db)]                         │
+│  - Namespace: operator namespace (overridable via spec.internal.namespace)   │
+│  - StatefulSet, 1 replica, registry.redhat.io/rhel9/postgresql-16            │
+│  - UID/GID 26 (SCC odh-db-internal-postgres), seccomp RuntimeDefault,        │
+│    drop ALL capabilities, SA token not mounted                               │
+│  - Headless Service <provider>:5432/TCP (clusterIP: None)                    │
+│  - ssl=on with cert-manager Certificate (when TLS enabled)                   │
+│  - PVC retained on provider/module deletion; no HA, no backup                │
+│  - Generated NetworkPolicy: ingress 5432 only from operator pods and         │
+│    namespaces holding provisioned claims; ingress: [] (deny) when none       │
+│         ▲                                                                    │
+│         │ Port: 5432/TCP                                                     │
+│         │ Protocol: PostgreSQL wire                                          │
+│         │ Encryption: per Secret sslmode (+ ca.crt)                          │
+│         │ Auth: Password (unique per-claim login role)                       │
+│         │ Scope: grants only on the claimed schema/database                  │
+│         │        (ReadWrite / ReadOnly)                                      │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  CLAIM NAMESPACES (tenants)                                                  │
+│                                                                              │
+│  [Consuming workloads] (model registry, Llama Stack/OGX, other RHOAI         │
+│   services)                                                                  │
+│  - Create DatabaseClaim / SchemaClaim (6443/TCP HTTPS, User/SA token + RBAC) │
+│  - Read connection Secret (Opaque, connection-type-protocol: postgres):      │
+│    host, port, user, password, dbname, sslmode[, schema][, ca.crt]           │
+│  ⚠ Namespace granularity: any pod in a claim namespace can reach 5432        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  HOST NETWORK                                                                │
+│                                                                              │
+│  [kube-apiserver as webhook caller] ──► 9443/TCP HTTPS (TLS cert-manager     │
+│                                         self-signed), no handlers            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (administrator-managed)                                   │
+│                                                                              │
+│  [External PostgreSQL] host:port defined in spec.external.connectionSecretRef│
+│  ◄── rhai-db-operator                                                        │
+│      Port: admin-defined  Protocol: PostgreSQL wire                          │
+│      Encryption: per sslmode (default require; require + CA → verify-ca)     │
+│        verify-ca  = InsecureSkipVerify + custom chain check (no hostname)    │
+│        verify-full = chain + hostname                                        │
+│        require/prefer/allow without CA = encrypted, server not authenticated │
+│      Auth: Password (admin connection Secret)                                │
+│      Capabilities gate DDL: CreateDatabase, CreateSchema                     │
+│  ◄── Consuming workloads: per-claim role, sslmode from connection Secret     │
+│  - No operator-generated NetworkPolicy; network isolation is the admin's job │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: odh-db-operator-manager-role (bound to SA odh-db-operator-operator)
+  - apiextensions.k8s.io customresourcedefinitions: create, get, list, watch, delete, patch
+  - "" secrets: create, delete, get, list, patch, update, watch (cluster-wide)
+  - "" configmaps, serviceaccounts, services: create, get, list, patch, watch
+  - "" persistentvolumeclaims: create, delete, get, list, patch, watch
+  - apps statefulsets: create, get, list, patch, watch
+  - cert-manager.io certificates, issuers: create, get, list, patch, watch
+  - networking.k8s.io networkpolicies: create, get, list, patch, watch
+  - rbac.authorization.k8s.io clusterroles: create, delete, get, patch
+  - rbac.authorization.k8s.io rolebindings: create, get, list, patch, watch, delete
+  - security.openshift.io securitycontextconstraints: get, use
+  - infrastructure.opendatahub.io databaseclaims, schemaclaims: get, list, patch, update, watch
+  - infrastructure.opendatahub.io databaseproviders: create, delete, get, list, update, watch
+  - infrastructure.opendatahub.io */status: get, patch, update; */finalizers: update
+  - services.platform.opendatahub.io databaseservices: get, list, update, watch
+    (+ status get, patch, update; finalizers update)
+  - events.k8s.io events: create, patch
+  - authentication.k8s.io tokenreviews / authorization.k8s.io subjectaccessreviews: create
+  - non-resource /metrics: get
+- ClusterRole: odh-db-operator-metrics-auth-role → tokenreviews, subjectaccessreviews: create
+- ClusterRole: odh-db-operator-metrics-reader → /metrics: get
+  (bound to data-science-collector-collector in opendatahub)
+- Role: odh-db-operator-leader-election-role (odh-db-operator-system)
+  - configmaps, coordination.k8s.io leases: create, delete, get, list, patch, update, watch
+  - events: create, patch
+- ClusterRole (operand): internal-provider-writer, applied at runtime by the DatabaseService reconciler
+  - configmaps, persistentvolumeclaims, secrets, serviceaccounts, services, statefulsets,
+    rolebindings, certificates, issuers, networkpolicies: create, get, patch
+  - RoleBinding in operator namespace → value of `operator-service-account`
+- SCC user: odh-db-internal-postgres (use), UID/GID 26 for Internal PostgreSQL pods
+
+Notable privileges: CRD create/delete, cluster-wide Secret CRUD and ClusterRole
+create/delete are broader than ordinary component operators usually hold.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy or sidecars. Transport security
+  comes from TLS on each listener and NetworkPolicy.
+
+NetworkPolicies:
+- Operator: ingress 8443/TCP from monitoring namespaces; 9443/TCP from host network;
+  egress: - {} (unrestricted, ODH-ADR-Operator-0016)
+- Internal PostgreSQL (generated per provider): ingress 5432/TCP from operator pods +
+  namespaces with provisioned claims; deny all when there are no claims
+
+Secrets:
+- metrics-server-cert (kubernetes.io/tls) - metrics TLS, OpenShift service-ca, auto-rotated
+  (certwatcher reload); mount optional, in-memory self-signed fallback
+- webhook-server-cert (kubernetes.io/tls) - webhook TLS, cert-manager selfsigned-issuer, auto-renewed
+- Internal admin Secret (Opaque) - postgres admin password (crypto/rand) + default dbname,
+  rhai-db-operator, not rotated (regenerated only if lost)
+- Internal TLS Secret (kubernetes.io/tls) - PostgreSQL server cert/key/CA, cert-manager
+  (managed self-signed Issuer or admin issuerRef), auto-renewed; hash in pod annotation triggers restart
+- External connection Secret (Opaque) - admin credentials for External provider, administrator, manual
+- Claim connection Secret (Opaque, claim namespace) - host/port/user/password/dbname/sslmode
+  [/schema][/ca.crt], SHA-256 credential-stamp, rhai-db-operator, no rotation (repaired if missing)
+
+FIPS:
+- Konflux build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, -tags strictfipsruntime,
+  dynamic link, runtime ubi9-minimal-pqc:9.8 (digest-pinned, OpenSSL present)
+- Hermetic build (Hermeto gomod prefetch); no rpms.lock.yaml (no extra RPMs installed)
+- Dev Containerfile (CGO_ENABLED=0, ubi10-micro) is not FIPS and not shipped
+
+Known Risks:
+1. Webhook listener on 9443 is enabled with no handlers: a TLS surface with no function.
+2. External verify-ca skips the hostname check; require/prefer/allow without a CA is unauthenticated.
+3. Metrics server silently falls back to a self-signed localhost cert.
+4. Internal backend is single-replica with no backup; the PVC is retained after deletion.
+5. Network isolation works per namespace: all pods in a claim namespace can reach 5432.
+6. Providers are cluster-scoped and there is no per-namespace allow-list, so anyone who can
+   create a claim can select any provider.

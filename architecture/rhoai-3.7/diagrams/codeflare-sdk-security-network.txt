@@ -1,0 +1,141 @@
+CODEFLARE-SDK - SECURITY NETWORK DIAGRAM (RHOAI 3.7)
+Source: architecture/rhoai-3.7/codeflare-sdk.md (v0.40.1, commit b622135)
+Deployment type: client library (pip package in workbench images); NO in-cluster
+workload, NO Services, NO Ingress, NO CRDs, NO shipped RBAC.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  USER ENVIRONMENT (runs with end-user identity)                             │
+│                                                                             │
+│  [codeflare-sdk in Python process]                                          │
+│  - Location: RHOAI Jupyter workbench pod OR user laptop                     │
+│  - Identity: user credentials via kube-authkit                              │
+│    (auto | kubeconfig | in-cluster SA | token | OIDC | OpenShift OAuth)     │
+│  - Deprecated: TokenAuthentication(skip_tls=True) disables TLS verify       │
+│  - Kube API CA bundle: CF_SDK_CA_CERT_PATH or                               │
+│    /etc/pki/tls/custom-certs/ca-bundle.crt (workbench) or kubeconfig        │
+│                                                                             │
+│  [Local TLS material]                                                       │
+│  - ~/.local/share/codeflare/tls/<cluster>-<ns>/{ca.crt,tls.crt,tls.key}     │
+│  - Files 0600, dir 0700; RSA-3072, SHA-256, 30-day validity                 │
+│  - env: RAY_USE_TLS, RAY_TLS_* exported by export_env()                     │
+│                                                                             │
+│     │ (A)                   │ (B)                  │ (C)            │ (D)   │
+└─────┼───────────────────────┼──────────────────────┼────────────────┼───────┘
+      │                       │                      │                │
+      │ (A) Port: 6443/TCP    │ (B) Port: 443/TCP    │ (C) 10001/TCP  │ (D) 443/TCP
+      │  (in-cluster 443/TCP) │  Protocol: HTTPS     │  Ray client    │  HTTPS
+      │  Protocol: HTTPS      │  Encryption: TLS,    │  (gRPC)        │  TLS
+      │  Encryption: TLS 1.2+ │   verified ONLY on   │  Encryption:   │  Auth: OIDC
+      │   verify_ssl=True     │   OpenShift and when │   mTLS when    │  device flow /
+      │  Auth: Bearer token / │   verify_tls=True    │   RAY_USE_TLS=1│  client creds
+      │   OIDC / client cert  │  Auth: user Bearer   │  Auth: SDK-    │  (optional)
+      │                       │   token in           │   generated    │
+      │                       │   Authorization hdr  │   client cert  │
+      ▼                       ▼                      │                ▼
+┌──────────────────────┐ ┌────────────────────────┐  │  ┌────────────────────────┐
+│ CLUSTER CONTROL PLANE│ │ INGRESS (platform)     │  │  │ EXTERNAL IDENTITY      │
+│                      │ │                        │  │  │                        │
+│ [Kubernetes /        │ │ [RHOAI data-science    │  │  │ [OIDC provider]        │
+│  OpenShift API]      │ │  Gateway]              │  │  │ - kube-authkit token   │
+│ - RBAC enforcement   │ │ - https://<host>/ray/  │  │  │   acquisition          │
+│   of user identity   │ │   <ns>/<cluster>       │  │  └────────────────────────┘
+│ - Server-side apply  │ │ - Auth enforced by     │  │
+│   field manager      │ │   Gateway / OAuth proxy│  │
+│   "codeflare-sdk"    │ │   (outside SDK)        │  │
+│                      │ │ - 200/302/401/403 =    │  │
+│                      │ │   "dashboard ready"    │  │
+│                      │ │                        │  │
+│                      │ │ [Legacy Route/Ingress] │  │
+│                      │ │ - 443/TCP HTTPS if     │  │
+│                      │ │   spec.tls, else       │  │
+│                      │ │   80/TCP HTTP (KinD)   │  │
+│                      │ │ - Bearer on OpenShift; │  │
+│                      │ │   none on non-OpenShift│  │
+└──────────┬───────────┘ └───────────┬────────────┘  │
+           │                         │ Port: 8265/TCP│
+           │ CR / Secret ops         │ Protocol: HTTP│
+           │                         │ Encryption:   │
+           │                         │  per KubeRay/ │
+           │                         │  Gateway cfg  │
+           ▼                         ▼               ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  NAMESPACE: <user data science project> (tenant boundary)                   │
+│                                                                             │
+│  [RayCluster / RayJob CRs]  ray.io/v1, created by SDK, reconciled by KubeRay│
+│    - Kueue labels: kueue.x-k8s.io/queue-name, kueue.x-k8s.io/priority-class │
+│    - enableIngress: False (SDK creates no ingress objects)                  │
+│                                                                             │
+│  [<cluster>-head-svc]  (owned by KubeRay)                                   │
+│    - 10001/TCP Ray client (gRPC, mTLS when TLS enabled)                     │
+│    - 8265/TCP  dashboard / Ray Jobs REST API (HTTP)                         │
+│                                                                             │
+│  [<cluster>-ca-secret-*]  (KubeRay-provisioned, label                       │
+│    ray.openshift.ai/cluster-name)  ** SDK READS CA PRIVATE KEY **           │
+│                                                                             │
+│  [RayJob files Secret]  zipped local files, ownerReference -> RayJob,       │
+│    mounted into KubeRay submitter pod -> Ray head 8265/TCP HTTP             │
+│                                                                             │
+│  [odh-trusted-ca-bundle ConfigMap]  optional mount into Ray pods at         │
+│    /etc/pki/tls/certs/ and /etc/ssl/certs/                                  │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Dashboard URL discovery cascade (via Kubernetes API, path A):
+  HTTPRoute (labels ray.io/cluster-name, ray.io/cluster-namespace)
+   -> parent Gateway listener hostname -> OpenShift Route exposing Gateway
+   -> GatewayConfig (services.platform.opendatahub.io/v1alpha1,
+      default subdomain data-science-gateway) -> Gateway status address
+   -> legacy Route ray-dashboard-<name> -> networking.k8s.io Ingress (KinD)
+  If cluster-wide httproutes list is forbidden, probes: <ns>,
+  redhat-ods-applications, opendatahub, default, ray-system.
+
+RBAC Summary:
+- The SDK ships NO ClusterRoles, Roles or bindings; all calls use the user's
+  identity and are authorized by Kubernetes RBAC.
+- Required user permissions (inferred from source):
+  - ray.io: rayclusters, rayjobs - create, patch, get, list, delete
+  - core: secrets - get, list, create, update (target namespace)
+  - kueue.x-k8s.io: localqueues, workloads, workloadpriorityclasses - get, list
+  - gateway.networking.k8s.io: httproutes, gateways - get, list
+  - route.openshift.io: routes - list
+  - Optional cluster-scoped reads (403/404 tolerated): datascienceclusters,
+    gatewayconfigs, operatorconditions
+- Test-only (NOT shipped): images/tests/rbac-test-user-permissions.yaml
+  (test-user-kueue-admin, test-user-ray-admin, kueue-batch-user-role bound to
+  Group/system:authenticated; test user granted cluster-admin, admin,
+  self-provisioner).
+
+Service Mesh Configuration:
+- None. The SDK configures no PeerAuthentication, AuthorizationPolicy or
+  network policy; network protection relies on KubeRay and the RHOAI Gateway.
+
+Secrets:
+- <cluster>-ca-secret-* (Opaque: ca.crt/tls.crt, tls.key/ca.key) - per-RayCluster
+  CA, provisioned by KubeRay; SDK reads cert AND private key; no auto-rotate
+  (manual refresh_certificates()).
+- RayJob files Secret (Opaque) - zipped local working-dir/entrypoint files;
+  created by SDK; garbage-collected with RayJob.
+- image_pull_secrets (kubernetes.io/dockerconfigjson) - user-specified,
+  referenced in generated pod specs.
+- Local files ~/.local/share/codeflare/tls/<cluster>-<ns>/ (0600) - client mTLS
+  material; 30-day validity; cleanup helpers.
+- minio-secret (Opaque) - e2e test fixture only.
+
+Crypto / FIPS:
+- cryptography (OpenSSL-backed); RSA-3072 e=65537, SHA-256, PKCS8 unencrypted
+  PEM keys. No MD5/SHA1. TLS uses library defaults (no min version/ciphers).
+- FIPS posture inherited from consuming notebook image.
+
+Security Risks / Notes:
+1. CA private key exposure: any user with Secret get in the namespace obtains
+   the Ray cluster CA key and can mint certificates trusted by that cluster.
+   Trust domain = namespace.
+2. Dashboard TLS verification disabled on non-OpenShift clusters
+   (_client_verify_tls); user-toggleable verify_tls=False; deprecated
+   skip_tls=True disables verification and suppresses urllib3 warnings.
+3. User bearer token is forwarded to the resolved dashboard host; a
+   mis-resolved host (e.g. label collision in cluster-wide HTTPRoute lookup,
+   first match used) would leak the token.
+4. Local TLS dir keyed only by <cluster>-<ns>: same names on two API servers
+   share/clobber certs.
+5. Platform CR lookup errors (403/404) are swallowed to None, so platform API
+   changes can silently degrade SDK behaviour.

@@ -1,0 +1,102 @@
+graph TB
+    %% KServe (RHOAI 3.7) - security network diagram
+    %% Source: architecture/rhoai-3.7/kserve.md (Network Architecture, Security, Data Flows)
+
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["Inference Client"]
+        UserCLI["User / Dashboard<br/>kubectl / UI"]
+    end
+
+    subgraph Ingress["INGRESS (Platform-owned)"]
+        Gateway["Platform Gateway - data-science-gateway<br/>Envoy / OSSM, 443/TCP<br/>TLS SIMPLE termination<br/>Kuadrant AuthPolicy / kube-rbac-proxy"]
+        IGRoute["OpenShift Route - InferenceGraph<br/>443/TCP edge / reencrypt"]
+    end
+
+    subgraph ClusterCP["CLUSTER CONTROL PLANE"]
+        APIServer["kube-apiserver<br/>6443/TCP HTTPS TLS 1.2+<br/>RBAC"]
+    end
+
+    subgraph AppsNS["Namespace: applications - overlay default opendatahub"]
+        direction TB
+        KWebhook["kserve-webhook-server-service<br/>443 → 9443/TCP HTTPS<br/>cert: kserve-webhook-server-cert - service-ca"]
+        KCtrl["kserve-controller-manager<br/>SA: kserve-controller-manager<br/>metrics 8443/TCP HTTPS, probes 8081/TCP HTTP"]
+        LWebhook["llmisvc-webhook-server-service<br/>443/TCP HTTPS, service-ca cert"]
+        LCtrl["llmisvc-controller-manager<br/>SA: llmisvc SA<br/>metrics 8443/TCP HTTPS"]
+        LMCtrl["kserve-localmodel-controller-manager<br/>SA: kserve-localmodel-controller-manager"]
+        LMAgent["kserve-localmodelnode-agent<br/>DaemonSet"]
+    end
+
+    subgraph OperatorNS["Namespace: operator"]
+        Module["kserve-module-controller-manager<br/>probes 8081/TCP<br/>RBAC: bind / escalate - most privileged"]
+    end
+
+    subgraph Monitoring["Namespace: openshift-monitoring"]
+        Prom["Prometheus"]
+    end
+
+    subgraph TenantNS["Namespace: user Data Science Project"]
+        direction TB
+        Predictor["ISVC model-server pod<br/>8080/TCP HTTP, gRPC h2c<br/>No auth middleware<br/>+ storage-initializer init, agent 9081/TCP"]
+        Router["InferenceGraph router<br/>8080/TCP HTTP/HTTPS, TLS 1.2 floor<br/>Bearer → TokenReview + SAR"]
+        EPP["EPP scheduler - InferencePool"]
+        VLLM["vLLM decode / prefill pods<br/>8000 / 8443 TCP HTTPS<br/>LLMISVC TLS on by default<br/>NetworkPolicy allow-all unless strict"]
+    end
+
+    subgraph Egress["EXTERNAL SERVICES"]
+        S3["S3-compatible storage<br/>443/TCP HTTPS<br/>AWS keys / IAM"]
+        Cloud["GCS / Azure Blob / Azure File<br/>443/TCP HTTPS"]
+        HF["Hugging Face / ModelScope<br/>443/TCP HTTPS, tokens"]
+        OCI["OCI registries<br/>443/TCP HTTPS, insecure opt-in"]
+        HDFS["HDFS / WebHDFS / Git<br/>configurable, Kerberos / password"]
+        Logger["Payload logger sink<br/>CloudEvents HTTP/HTTPS<br/>TlsSkipVerify option"]
+    end
+
+    %% Ingress flows
+    Client -->|"HTTPS/443<br/>TLS<br/>Gateway auth policy"| Gateway
+    Gateway -->|"HTTP or h2c/8080<br/>HTTPRoute"| Predictor
+    Gateway -->|"gRPC ext-proc<br/>TLS when enabled"| EPP
+    Gateway -->|"HTTPS/8000-8443<br/>TLS, DestinationRule"| VLLM
+    Client -->|"HTTPS/443<br/>Bearer token"| IGRoute
+    IGRoute -->|"HTTP or HTTPS/8080"| Router
+    Router -->|"HTTP/HTTPS<br/>forwarded headers"| Predictor
+    Router -->|"HTTPS/6443<br/>TokenReview + SAR"| APIServer
+
+    %% Control-plane flows
+    UserCLI -->|"HTTPS/6443<br/>TLS 1.2+<br/>User Bearer token"| APIServer
+    APIServer -->|"HTTPS/443→9443<br/>TLS service-ca<br/>admission, failurePolicy Fail"| KWebhook
+    APIServer -->|"HTTPS/443<br/>admission + /convert"| LWebhook
+    KCtrl -->|"HTTPS/6443<br/>SA token"| APIServer
+    LCtrl -->|"HTTPS/6443<br/>SA token"| APIServer
+    LMCtrl -->|"HTTPS/6443<br/>SA token"| APIServer
+    LMAgent -->|"HTTPS/6443<br/>SA token"| APIServer
+    Module -->|"HTTPS/6443<br/>SA token, SSA"| APIServer
+    Prom -->|"HTTPS/8443<br/>Bearer → TokenReview/SAR"| KCtrl
+    Prom -->|"HTTPS/8443"| LCtrl
+    EPP -.->|"HTTPS metrics<br/>skip-verify unless cert rotation"| VLLM
+
+    %% Egress flows
+    Predictor -->|"HTTPS/443<br/>TLS verify configurable"| S3
+    Predictor -->|HTTPS/443| Cloud
+    Predictor -->|HTTPS/443| HF
+    Predictor -->|HTTPS/443| OCI
+    Predictor -->|"HTTP/S configurable"| HDFS
+    Predictor -.->|"CloudEvents<br/>optional TLS"| Logger
+    LMAgent -->|"HTTPS/443<br/>download Jobs"| S3
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef controlplane fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef privileged fill:#f8cecc,stroke:#b85450,stroke-width:3px
+    classDef tenant fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef risk fill:#fff2cc,stroke:#b85450,stroke-width:3px,stroke-dasharray: 5 5
+
+    class Client,UserCLI external
+    class Gateway,IGRoute ingress
+    class APIServer,Prom controlplane
+    class KWebhook,KCtrl,LWebhook,LCtrl,LMCtrl,LMAgent internal
+    class Module privileged
+    class Predictor,Router,EPP,VLLM tenant
+    class S3,Cloud,HF,OCI,HDFS externalservice
+    class Logger risk

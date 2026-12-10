@@ -1,0 +1,42 @@
+sequenceDiagram
+    participant Client as Client<br/>(SDK, Codex, Claude Code, app)
+    participant Praxis as praxis-ai listener<br/>8080/TCP HTTP/1.1, HTTP/2<br/>optional TLS 1.2/1.3
+    participant EPP as llm-d EPP<br/>gRPC ext_proc (config port, e.g. 3001)
+    participant Backend as Inference backend<br/>vLLM / LLMISvc (config port)
+    participant Hosted as Hosted provider<br/>443/TCP HTTPS
+    participant PG as PostgreSQL<br/>5432/TCP TLS (native-tls)
+    participant MCP as MCP gateway (Kuadrant/Authorino)<br/>to MCP server
+
+    Note over Client,Hosted: Flow 1: Chat Completions / Messages inference
+    Client->>Praxis: POST /v1/chat/completions or /v1/messages<br/>Auth: deployment-owned (upstream gateway, mTLS, SPIFFE)
+    Note right of Praxis: classify, model_to_header, translate,<br/>router, load_balancer
+    alt Self-hosted backend
+        Praxis->>Backend: HTTP/HTTPS (optional TLS, EMS)<br/>credential_injection or none
+        Backend-->>Praxis: Response (SSE streaming)
+    else Hosted provider
+        Praxis->>Hosted: HTTPS TLS 1.2/1.3<br/>API key / AWS SigV4 / Entra ID / GCP ADC
+        Hosted-->>Praxis: Response (SSE streaming)
+    end
+    Note right of Praxis: token usage, translation back, metrics
+    Praxis-->>Client: Response (provider-native shape)
+
+    Note over Client,EPP: Flow 2: llm-d endpoint picking (llmd-ext-proc feature)
+    Client->>Praxis: HTTP inference request<br/>optional TLS, deployment-owned auth
+    Praxis->>EPP: gRPC full-duplex ext_proc stream<br/>plaintext in example, no auth
+    EPP-->>Praxis: x-gateway-destination-endpoint<br/>+ envoy.lb metadata (must match)
+    Praxis->>Backend: endpoint_selector routes to selected vLLM pod<br/>HTTP, optional TLS
+    Backend-->>Praxis: Inference response
+    Praxis-->>Client: Response
+
+    Note over Client,MCP: Flow 3: Stateful Responses + agentic MCP tool loop (experimental)
+    Client->>Praxis: POST /v1/responses<br/>trusted owner assertion to state_owner
+    Praxis->>PG: Load prior state (PostgreSQL wire, TLS)<br/>client cert or SCRAM, owner-triple scoped
+    PG-->>Praxis: Stored response / conversation
+    loop Agentic tool loop
+        Praxis->>Backend: Inference call (HTTP, optional TLS)<br/>credential_injection
+        Backend-->>Praxis: Tool call request
+        Praxis->>MCP: MCP streamable HTTP (optional TLS)<br/>forwarded authorization header
+        MCP-->>Praxis: Tool result
+    end
+    Praxis->>PG: Persist response (TLS, client cert)
+    Praxis-->>Client: HTTP/SSE response

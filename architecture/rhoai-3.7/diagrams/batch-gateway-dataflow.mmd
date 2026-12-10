@@ -1,0 +1,57 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant GW as OpenShift Gateway<br/>openshift-ai-inference<br/>443/TCP HTTPS
+    participant KAPI as kube-apiserver<br/>6443/TCP HTTPS
+    participant API as batch-gateway-apiserver<br/>8000/TCP HTTP/HTTPS
+    participant Store as File store<br/>S3/GCS 443/TCP or PVC
+    participant PG as PostgreSQL<br/>5432/TCP
+    participant Proc as batch-gateway-processor<br/>StatefulSet
+    participant Q as Async queue<br/>Redis 6379 / PG 5432
+    participant AP as async-processor<br/>llm-d-async
+    participant IGW as batch-internal-gateway<br/>80/443 ClusterIP
+    participant EPP as EPP / InferencePool / vLLM<br/>8000/TCP HTTPS
+    participant GC as batch-gateway-gc
+
+    Note over Client,PG: Flow 1: Batch submission (RHOAI)
+    Client->>GW: POST /v1/files (JSONL), POST /v1/batches<br/>TLS 1.2+, Bearer token
+    GW->>KAPI: TokenReview (Authorino)
+    KAPI-->>GW: authenticated user
+    Note over GW: RateLimitPolicy (429 on limit)
+    GW->>API: Forward + inject X-Gateway-Token,<br/>X-MaaS-Username (TLS if apiserver TLS on)
+    Note over API: ProxyToken check (constant-time),<br/>RequireTenant
+    API->>Store: Upload input file (tenant prefix t-sha256)<br/>S3 keys / ADC
+    API->>PG: Insert file/job rows, enqueue job<br/>persist pass-through Authorization header
+    API-->>GW: 200 batch object
+    GW-->>Client: batch id (UUID)
+
+    Note over Proc,EPP: Flow 2: Batch execution (async dispatch, RHOAI default)
+    Proc->>PG: Dequeue job (processor_id = pod name)
+    Proc->>Store: Download input file
+    Note over Proc: Build per-model plan files on emptyDir<br/>(group by model + system-prompt hash)
+    Proc->>Q: Enqueue inference requests<br/>+ forwarded Authorization
+    Q->>AP: Consume (Prometheus-budget gates)
+    AP->>IGW: POST /{ns}/{isvc}/v1/* via batch-llm-route<br/>Bearer token
+    Note over IGW: AuthPolicy SubjectAccessReview<br/>get llminferenceservices (403 per line if denied)
+    IGW->>EPP: Route with x-llm-d-inference-objective<br/>(sheddable batch band), TLS
+    EPP-->>IGW: Completion
+    IGW-->>AP: Response
+    AP-->>Q: Result
+    Q-->>Proc: Result
+    Proc->>Store: Upload output / error files
+    Proc->>PG: Update status, progress, checkpoints
+
+    Note over Proc,EPP: Flow 3: Sync dispatch (chart default)
+    Proc->>EPP: HTTP/HTTPS inference (AIMD concurrency)<br/>forwarded Authorization, optional API key / mTLS
+    EPP-->>Proc: Completion (429/5xx triggers backoff)
+
+    Note over GC,Store: Flow 4: Garbage collection and orphan recovery
+    GC->>KAPI: Watch processor StatefulSet/pods<br/>SA token, namespaced Role
+    GC->>PG: Delete expired rows, re-queue orphaned jobs
+    GC->>Store: Delete expired objects
+
+    Client->>GW: GET /v1/batches/{id}, GET /v1/files/{id}/content
+    GW->>API: Forward (authenticated headers)
+    API->>PG: Lookup (tenant_id must match, else 404)
+    API->>Store: Stream output file
+    API-->>Client: Status / results JSONL

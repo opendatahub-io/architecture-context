@@ -1,0 +1,48 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client / Dashboard / MCP<br/>(external caller)
+    participant Proxy as kube-rbac-proxy<br/>8443/TCP HTTPS
+    participant API as eval-hub API<br/>8080/TCP loopback
+    participant DB as PostgreSQL<br/>5432/TCP
+    participant MLflow as MLflow<br/>per URI HTTPS
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Init as eval-runtime-init
+    participant Adapter as Provider Adapter
+    participant Sidecar as eval-runtime-sidecar<br/>8080/TCP in-pod
+    participant Ext as Git / HF / S3<br/>443/TCP
+    participant Model as Model Endpoint<br/>per URL HTTPS
+    participant OCI as OCI Registry<br/>443/TCP
+
+    Note over Client,K8s: Flow 1 - Submit evaluation job
+    Client->>Proxy: POST /api/v1/evaluations/jobs<br/>HTTPS TLS (service-ca / Route), Bearer token
+    Proxy->>API: Forward + X-User, X-Tenant<br/>HTTP loopback (or HTTPS TLS 1.2+)
+    API->>DB: INSERT evaluation (tenant_id)<br/>DB password, sslmode per DSN
+    API->>MLflow: Create/lookup experiment<br/>TLS 1.2-1.3, Bearer SA token
+    API->>K8s: Create ConfigMap, NetworkPolicy, Secret, Job<br/>in tenant namespace, SA token
+    API-->>Proxy: 202 Accepted (job id)
+    Proxy-->>Client: Response
+
+    Note over Init,OCI: Flow 2 - Job execution and status callback
+    K8s->>Init: Start Job pod
+    Init->>Ext: Download test data / sources<br/>HTTPS, Git creds / HF token / AWS creds
+    Init-->>Adapter: Staged data in emptyDir
+    Adapter->>Sidecar: Inference request<br/>HTTP localhost, no auth
+    Sidecar->>Model: Forward + injected API key<br/>TLS 1.2-1.3
+    Model-->>Sidecar: Completion
+    Sidecar-->>Adapter: Completion
+    Adapter->>Sidecar: POST /api/v1/evaluations/jobs/{id}/events
+    Sidecar->>Proxy: Forward + projected SA token<br/>HTTPS 8443, TLS 1.2+ (service-ca CA)
+    Proxy->>API: X-User, X-Tenant
+    API->>DB: Persist status / results
+    Adapter->>Sidecar: MLflow tracking / OCI push
+    Sidecar->>MLflow: Injected Bearer token, TLS 1.2+
+    Sidecar->>OCI: Injected registry creds, TLS 1.2+
+
+    Note over Client,Model: Flow 3 - Collection generation
+    Client->>Proxy: POST /api/v1/evaluations/collections/generation<br/>Bearer token
+    Proxy->>API: X-User, X-Tenant
+    API->>K8s: Create generation Job (runner image)<br/>SA token
+    Note right of K8s: eval-generation-worker runs LLM loop<br/>against model endpoint (model credential)
+    API->>DB: ResourceJanitor retention sweep (24h ±20%)
+
+    Note over API: Flow 4 - Metrics: Prometheus scrapes 8081/TCP HTTP, no auth<br/>OTLP export to collector 4317/TCP gRPC (TLS unless insecure)

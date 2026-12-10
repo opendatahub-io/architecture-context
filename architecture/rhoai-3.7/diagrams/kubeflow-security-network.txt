@@ -1,0 +1,172 @@
+KUBEFLOW (RHOAI 3.7) - NOTEBOOK CONTROLLERS - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/kubeflow.md (commit 012e58a, branch rhoai-3.7)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User Browser]                                                              │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS                                                    │
+│         │ Auth: OAuth/OIDC (platform gateway auth)                           │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (namespace: openshift-ingress)                                      │
+│                                                                              │
+│  [Gateway data-science-gateway] (or entry from odh-notebook-controller-config│
+│   `ingresses`, selected by Namespace annotation opendatahub.io/ingress-name) │
+│  - Port: 443/TCP, TLS mode SIMPLE (Gateway-terminated)                       │
+│  - HTTPRoute nb-<ns>-<name> (central controller namespace)                   │
+│    path prefix /notebook/<ns>/<name>                                         │
+│  - ReferenceGrant in user namespace permits cross-namespace backend          │
+│         │                                                                    │
+│         │ Port: 8443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (service-ca cert <nb>-kube-rbac-proxy-tls)         │
+│         │ Auth: Bearer token (user OAuth token)                              │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACE (Data Science Project - tenant boundary)                     │
+│                                                                              │
+│  [Service <nb>-kube-rbac-proxy] ClusterIP 8443/TCP → 8443                    │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [Notebook Pod] (StatefulSet, 1 replica, ServiceAccount: <nb>)               │
+│   ├─ [kube-rbac-proxy sidecar] (injected by mutating webhook)                │
+│   │   - Listens 8443/TCP TLS; --tls-min-version / --tls-cipher-suites /      │
+│   │     --tls-curve-preferences from cluster APIServer tlsSecurityProfile    │
+│   │   - TokenReview + SubjectAccessReview: get notebooks/<name> in <ns>      │
+│   │       │ Port: 6443/TCP  HTTPS  TLS 1.2+                                  │
+│   │       │ Auth: <nb> SA token (ClusterRoleBinding system:auth-delegator)   │
+│   │       └──────────────────────────────► [Kubernetes API Server]           │
+│   │       │                                                                  │
+│   │       │ Port: 8888/TCP  Protocol: HTTP  Encryption: None (loopback)      │
+│   │       │ Auth: X-Auth-Request-User / X-Auth-Request-Groups headers        │
+│   │       ▼                                                                  │
+│   └─ [Jupyter server] 127.0.0.1:8888                                         │
+│                                                                              │
+│  [Service <nb>] ClusterIP 80/TCP → 8888  HTTP  NO TLS  NO AUTH               │
+│   - Ingress limited by NetworkPolicy <nb>-ctrl-np: TCP 8888 only from        │
+│     controller namespace                                                     │
+│                                                                              │
+│  Per-notebook NetworkPolicies:                                               │
+│   - <nb>-ctrl-np        : ingress TCP 8888 from controller namespace         │
+│   - kube-rbac-proxy NP  : ingress TCP 8443                                   │
+│   - <nb>-egress         : egress ALLOW-ALL  (!) no egress restriction        │
+│                                                                              │
+│  Egress from notebook: any / any (platform or firewall controls only)        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CONTROLLER NAMESPACE (opendatahub by default; operator applications ns)     │
+│                                                                              │
+│  [odh-kf-notebook-controller]  SA: notebook-controller-service-account       │
+│  - Image: rhoai/odh-kf-notebook-controller-rhel9                             │
+│  - 8443/TCP /metrics HTTPS (kf-notebook-controller-metrics-tls) Bearer+SAR   │
+│  - 8081/TCP /healthz /readyz HTTP, no auth                                   │
+│  - Service notebook-controller-service: 443/TCP (/convert), 8443/TCP metrics │
+│         │                                                                    │
+│         │ Culler (CullingReconciler):                                        │
+│         │ Port: 80/TCP → 8888                                                │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: NONE (plaintext)                                       │
+│         │ Auth: NONE                                                         │
+│         │ URL: http://<nb>.<ns>.svc.cluster.local/notebook/<ns>/<nb>/        │
+│         │      api/kernels, api/terminals                                    │
+│         └──────────────────────────────► [Service <nb>] (user namespace)     │
+│                                                                              │
+│  [odh-notebook-controller]  SA: odh-notebook-controller manager              │
+│  - Image: rhoai/odh-notebook-controller-rhel9                                │
+│  - 8443/TCP webhook HTTPS (Service odh-notebook-controller-webhook-service   │
+│    443/TCP; cert odh-notebook-controller-webhook-cert)                       │
+│  - 8080/TCP /metrics HTTPS (Service odh-notebook-controller-service 8443;    │
+│    cert odh-notebook-controller-metrics-tls) Bearer+SAR                      │
+│  - 8081/TCP /healthz /readyz HTTP, no auth                                   │
+│  - Controller NetworkPolicy: 8443 open, 8080 monitoring-only, egress allow   │
+│                                                                              │
+│  Both controllers ──► Kubernetes API 6443/TCP HTTPS TLS 1.2+ (SA token)      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [Kubernetes API Server] 6443/TCP HTTPS                                      │
+│   │                                                                          │
+│   │ Admission: POST /mutate-notebook-v1, /validate-notebook-v1               │
+│   │ Port: 443/TCP → 8443/TCP  HTTPS  TLS (cluster tlsSecurityProfile)        │
+│   │ failurePolicy: Fail  sideEffects: None                                   │
+│   └──────────────────────────────► [odh-notebook-controller webhook]         │
+│   │                                                                          │
+│   │ CRD conversion: POST /convert  443/TCP HTTPS TLS                         │
+│   └──────────────────────────────► [notebook-controller-service]             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING (openshift-monitoring)                                           │
+│                                                                              │
+│  [Prometheus] ──ServiceMonitor──► KF 8443/TCP, ODH 8443(→8080)/TCP           │
+│   HTTPS, TLS service-ca, Bearer token (TokenReview + SAR)                    │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+TLS Posture:
+- Both managers read config.openshift.io/v1 APIServer.spec.tlsSecurityProfile at
+  startup (metrics server; ODH also webhook server). Profile watcher restarts the
+  process on change. Fallback without OpenShift API: TLS 1.2 min + intermediate.
+- ODH validates TLS adherence policy and refuses to start on unknown posture.
+- Profile projected into each kube-rbac-proxy sidecar; changes deferred on running
+  notebooks via update-pending annotation.
+- "Old" profile can enable insecure cipher suites if an admin selects it.
+- FIPS: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, OpenSSL via ubi-minimal-pqc.
+
+RBAC Summary:
+- ClusterRole: notebook-controller-role (KF)
+  - kubeflow.org notebooks, notebooks/finalizers, notebooks/status: *
+  - apps statefulsets: *; core services: *
+  - core pods: delete, get, list, watch
+  - core events: create, get, list, patch, watch
+  - networking.istio.io virtualservices: * (USE_ISTIO=false on RHOAI)
+- ClusterRole: proxy-role
+  - tokenreviews, subjectaccessreviews: create
+- ClusterRole: manager-role (ODH)  (!) broad, cluster-wide
+  - core configmaps, secrets, serviceaccounts, services: create, get, list, patch, update, watch
+  - core events: create, patch; core namespaces: get, list, watch
+  - rbac clusterrolebindings, rolebindings: create, delete, get, list, patch, update, watch
+  - rbac clusterroles: get; roles: create, get, list, patch, update, watch
+  - networking.k8s.io networkpolicies (+finalizers): create, delete, get, list, patch, update, watch
+  - gateway.networking.k8s.io httproutes, referencegrants: create, delete, get, list, patch, update, watch
+  - gateway.networking.k8s.io gateways: get, list, watch
+  - image.openshift.io imagestreams: get, list, watch
+  - route.openshift.io routes: get, list, watch
+  - oauth.openshift.io oauthclients: delete, get, list, patch, update, watch (legacy cleanup)
+  - datasciencepipelinesapplications: get, list, watch; dspa/api: create, delete, get, patch, update
+  - kubeflow.org notebooks: get, list, patch, update, watch; finalizers: patch, update; status: get
+  - tokenreviews, subjectaccessreviews: create
+- Role: leader-election-role (configmaps, events, leases)
+- User roles: notebooks-edit / notebooks-view / notebooks-admin (aggregated)
+- Runtime bindings per notebook:
+  - <nb>-rbac-<ns>-auth-delegator (ClusterRoleBinding → system:auth-delegator, SA <nb>)
+    cleaned up by finalizer (cannot be owner-referenced)
+  - <nb>-mlflow (RoleBinding → mlflow-operator-mlflow-integration) when MLFLOW_ENABLED
+  - DSP pipeline RoleBinding when SET_PIPELINE_RBAC
+
+Admission Controls (validating webhook denies):
+- hostNetwork, hostPID, hostIPC, hostPath volumes
+- privileged / allowPrivilegeEscalation container security contexts
+- serviceAccountName other than the notebook name
+- removal of the MLflow instance annotation on update
+
+Service Mesh Configuration:
+- None. USE_ISTIO=false on RHOAI; no PeerAuthentication / AuthorizationPolicy.
+
+Secrets:
+- odh-notebook-controller-webhook-cert (kubernetes.io/tls) - webhook serving cert, service-ca, auto-rotate
+- odh-notebook-controller-metrics-tls (kubernetes.io/tls) - ODH metrics cert, service-ca, auto-rotate
+- kf-notebook-controller-metrics-tls (kubernetes.io/tls) - KF metrics cert, service-ca, auto-rotate
+- <notebook>-kube-rbac-proxy-tls (kubernetes.io/tls) - per-notebook sidecar cert, service-ca, auto-rotate
+- ds-pipeline-config (Opaque, user ns) - Elyra runtime config incl. DSP endpoint and S3
+  credentials copied from DSPA s3CredentialSecret; resynced on reconcile, no rotation
+
+Key Risks:
+1. ODH ClusterRole has cluster-wide create/delete on clusterrolebindings, rolebindings,
+   networkpolicies and write on secrets/configmaps - controller compromise = escalation.
+2. Culler uses plaintext, unauthenticated HTTP to notebook Services (NetworkPolicy-limited).
+3. Per-notebook egress NetworkPolicy is allow-all.
+4. Notebooks without inject-auth have no auth layer; non-auth HTTPRoute backend port 8888
+   vs Service port 80 mismatch (unverified at runtime).
+5. Both webhooks failurePolicy: Fail - ODH controller outage blocks Notebook CREATE/UPDATE.
+6. S3 credentials copied into a notebook-mounted secret in each tenant namespace.

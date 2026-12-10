@@ -1,0 +1,169 @@
+OpenShell (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/openshell.md (commit 567786b, branch rhoai-3.7)
+Deployment: Helm chart + deploy/rhoai/install.py (no operator), one gateway per team namespace
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [openshell CLI / SDK]                            [Browser]                  │
+│     │  (a) to OIDC issuer: 443/TCP HTTPS TLS 1.2+, PKCE                       │
+│     │                                                 │                      │
+│     │ Port: 443/TCP                                   │ Port: 443/TCP        │
+│     │ Protocol: gRPC (HTTP/2)                         │ Protocol: HTTPS      │
+│     │ Encryption: TLS, passthrough (end-to-end)       │ Encryption: TLS edge │
+│     │ Auth: OIDC Bearer token                         │ Auth: OIDC PKCE S256 │
+│     ▼                                                 ▼                      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                  │
+│                                                                              │
+│  [Route openshell]  gateway-<ns>.<apps-domain>                               │
+│  - 443/TCP → 8080/TCP, TLS mode: passthrough (gateway terminates TLS)        │
+│  [Route openshell-dashboard]  dashboard-<ns>.<apps-domain>                   │
+│  - 443/TCP, TLS mode: edge → oauth2-proxy → Dashboard                        │
+│  [GRPCRoute openshell] (optional, disabled by default)                       │
+│  - Gateway API / Envoy Gateway, BackendTLSPolicy re-encrypt                  │
+│     │                                                                        │
+│     │ Port: 8080/TCP   Protocol: gRPC + HTTP (multiplexed)                    │
+│     │ Encryption: TLS 1.2/1.3 (rustls 0.23, aws-lc-rs NON-FIPS)               │
+│     │ Auth: OIDC Bearer; optional mTLS (RHOAI: enableMtls=false)              │
+│     ▼                                                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - Namespace: openshell-team (release ns, workspaceMode     │
+│  shared). No service mesh. Isolation = gateway authZ + NetworkPolicy.        │
+│                                                                              │
+│  [openshell gateway]  (Deployment; StatefulSet when SQLite)                  │
+│  - ServiceAccount: openshell     Image: odh-openshell-gateway-rhel10         │
+│  - 8080/TCP gRPC+HTTP TLS  | 8081/TCP health (plain HTTP, no auth)           │
+│  - 9090/TCP metrics (HTTP, optional TLS / mTLS)                              │
+│  - AuthN chain (fail-closed, first match wins):                              │
+│      1. Sandbox session JWT (Ed25519, TTL 3600s)                             │
+│      2. Compute-driver bootstrap (projected SA token → TokenReview,          │
+│         scoped to IssueSandboxToken)                                         │
+│      3. Shared supervisor token                                              │
+│      4. OIDC user bearer (JWKS, audience + roles claim)                      │
+│  - AuthZ: method_authz + workspace_authz (membership/role)                   │
+│  - Public: /auth/connect, /auth/oidc-config, /.well-known/jwks.json,         │
+│            /.well-known/openid-configuration                                 │
+│  - /_ws_tunnel (WSS gRPC tunnel) disabled by default                         │
+│     │                    ▲                          │                        │
+│     │ SSH 2222/TCP       │ gRPC 8080/TCP TLS        │ gRPC 8080/TCP TLS      │
+│     │ Auth: gateway      │ Auth: supervisor token / │ peer SA token          │
+│     │ SSH identity       │ sandbox session JWT      ▼                        │
+│     │ NetPol: ingress    │ CA: OPENSHELL_TLS_CA   [openshell-peer headless]  │
+│     │ from gateway only  │                        (HA replicas)              │
+│     │                    │                                                   │
+│     │      [openshell-supervisor]  (shared pool, ≤128 sandboxes/pod,         │
+│     │       ≤32 supervisors/gateway)  Image: odh-openshell-supervisor-rhel10 │
+│     │      - 5500/TCP runtime (gRPC, encryption NOT DETERMINED)              │
+│     │      - 5501/TCP health | 8443/TCP app listener (TLS)                   │
+│     │      - NetworkPolicy: ingress 5500 only from                           │
+│     │        openshell.ai/boundary-role=workload pods; EGRESS UNRESTRICTED   │
+│     │      - L4/L7 policy (OPA regorus / Cedar), credential injection, OCSF  │
+│     │                    ▲                                                   │
+│     │                    │ Port: 5500/TCP  Protocol: gRPC / HTTP proxy       │
+│     │                    │ Encryption: not determined                        │
+│     ▼                    │ Auth: sandbox identity                            │
+│  [Agent sandbox pod]  (created by Agent Sandbox Operator from Sandbox CR)    │
+│  - Runtime: openshell-sandbox (static glibc, UID 65532, ubi-micro)           │
+│  - Landlock + seccomp + network namespace confinement                        │
+│  - Optional RuntimeClass (e.g. kata), optional user namespaces               │
+│  - Per-sandbox NetworkPolicy + generation-scoped bootstrap Secret            │
+│                                                                              │
+│  [OpenShell Dashboard] → gateway grpcs://openshell.<ns>.svc:8080             │
+│  - TLS (CA from openshell-client-tls), user OIDC Bearer                      │
+│                                                                              │
+│  [Kubernetes API 6443/TCP]  ← gateway (SA token), Agent Sandbox Operator     │
+│  [Prometheus] (optional) → gateway 9090/TCP                                  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress)                                                  │
+│                                                                              │
+│  Gateway →                                                                   │
+│  [Kubernetes API]   6443/TCP HTTPS TLS 1.2+   ServiceAccount token           │
+│  [PostgreSQL 15+]   5432/TCP TLS per sslmode  Password in URI (Secret)       │
+│                     (verify-full currently requires a public CA)             │
+│  [OIDC issuer]      443/TCP HTTPS TLS 1.2+    None (JWKS / discovery);       │
+│                     optional private CA ConfigMap openshell-oidc-ca          │
+│  [Vault/OpenBao]    8200/TCP HTTPS (optional) Kubernetes auth                │
+│  [OTLP collector]   4317/TCP gRPC (optional)  TLS or plaintext               │
+│  [SPIRE agent]      Unix socket (optional)    SPIFFE Workload API            │
+│                                                                              │
+│  Supervisor →                                                                │
+│  [Policy-approved endpoints, e.g. inference APIs]                            │
+│                     any port (typically 443/TCP) HTTPS/TCP, TLS 1.2+         │
+│                     Auth: injected provider credentials (API key, token      │
+│                     exchange, SigV4). Supervisor may terminate/re-originate  │
+│                     TLS for L7 policy.                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: openshell  (bound by ClusterRoleBinding to SA openshell)
+  - node.k8s.io runtimeclasses: get
+  - scheduling.k8s.io priorityclasses: get
+  - authentication.k8s.io tokenreviews: create
+  - core nodes: get, list, watch
+  - core namespaces: get (+ list, watch non-shared; + create, delete managed)
+  - core persistentvolumeclaims: get (non-shared with allowDriverConfig)
+  - agents.x-k8s.io sandboxes, sandboxes/status: create, delete, get, list,
+    patch, update, watch (non-shared)
+  - core events: get, list, watch (non-shared)
+  - core pods: create, delete, get, list, patch, watch (non-shared)
+  - core configmaps: get, create (non-shared with additional CA)
+  - core services: create, get (non-shared)
+  - networking.k8s.io networkpolicies: create, get (non-shared);
+    patch on openshell-sandbox-ssh
+  - core secrets: create, delete (managed)
+  - core serviceaccounts: create, get (managed)
+- Role: openshell-sandbox (sandbox ns) → SA openshell
+  - agents.x-k8s.io sandboxes(+status): create, delete, get, list, patch, update, watch
+  - pods: create, delete, get, list, patch, watch | events: get, list, watch
+  - services: create, get | secrets: create, delete
+  - networking.k8s.io networkpolicies: create, get
+- Role: openshell-peer (release ns) → SA openshell
+  - pods: get | services <supervisor>: get | secrets <supervisor>-token: get, patch
+- Role: openshell-credential-secrets (optional, credential ns) → SA openshell
+  - secrets (ALL in namespace): get, create, patch, delete
+- Role: openshell-workspace-secret-source (sandbox ns) → SA openshell
+  - secrets (named TLS / pull secrets): get
+- Role: certgen hook (release ns) → certgen hook SA
+  - secrets: get, create | configmaps: get, create, update
+
+Service Mesh Configuration:
+- None. OpenShell does not use Istio/Service Mesh. Transport security is
+  application TLS (rustls). Network isolation relies on Kubernetes
+  NetworkPolicy (requires an enforcing CNI such as OVN-Kubernetes):
+  - openshell-sandbox-ssh: sandbox 2222/TCP ingress only from gateway pods
+  - supervisor NetworkPolicy: 5500/TCP ingress only from workload pods;
+    egress unrestricted
+  - driver-created per-sandbox NetworkPolicies
+
+Secrets:
+- openshell-server-tls (kubernetes.io/tls) - gateway server cert; certgen hook
+  (no rotation) or cert-manager (rotates)
+- openshell-server-client-ca (Opaque, ca.crt) - client CA for mTLS; certgen
+- openshell-client-tls (kubernetes.io/tls) - client cert for sandboxes/Dashboard
+- openshell-jwt-keys (Opaque) - Ed25519 signing.pem/public.pem/kid for sandbox JWTs
+- openshell-credential-storage-key-encryption-key (Opaque, 32-byte KEK) -
+  AES-256-GCM for DB-stored provider credentials; one KEK for all workspaces;
+  must be backed up with the DB
+- openshell-supervisor-token (Opaque) - shared supervisor → gateway token;
+  gateway-managed
+- openshell-gateway-db (Opaque, uri) - PostgreSQL URI; installer/admin
+- openshell-oidc-ca (ConfigMap, ca.crt) - private OIDC issuer CA
+- openshell-dashboard-oidc (Opaque) - Dashboard OIDC client-secret, cookie-secret
+- Per-sandbox bootstrap Secrets (Opaque) - generation-scoped; compute driver
+- Provider credential Secrets (Opaque, SHA-256 names, optional) - K8s Secrets driver
+
+Security Notes / Risks:
+- Crypto: aws-lc-rs default backend (aws-lc-sys 0.44, non-FIPS). Strict FIPS
+  posture explicitly unsupported (verify_posture → UnsupportedPosture).
+  Sandbox binary is statically linked. Gateway Konflux fips-check-blocking:
+  false (OCPEXCEPT-75/76). Do not assume validated crypto on FIPS clusters.
+- Shared supervisor: one compromise can span up to 128 sandboxes and
+  possibly multiple workspaces.
+- Shared workspace mode: all workspaces' sandboxes share one namespace,
+  one gateway SA, one DB and one KEK.
+- managed/operator modes grant cluster-wide pod/sandbox/secret control and
+  namespace create/delete to the gateway SA.
+- Supervisor 5500/TCP transport encryption: not determined from source.
+- server.auth.allowUnauthenticatedUsers (default false) is UNSAFE, dev only.
+- deploy/rhoai docs still pin RHOAI 3.6 -rhel9 digests; substitute 3.7 -rhel10.

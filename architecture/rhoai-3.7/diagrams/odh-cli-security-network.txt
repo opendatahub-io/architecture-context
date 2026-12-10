@@ -1,0 +1,122 @@
+odh-cli (rhai-cli / kubectl-odh) - Security Network Diagram
+Source: architecture/rhoai-3.7/odh-cli.md (a75a157, branch rhoai-3.7)
+Deployment type: client-side CLI tool / ephemeral container. No in-cluster
+workload, Services, Ingress, CRDs, webhooks or shipped RBAC.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  LOCAL HOST (Admin workstation or ad-hoc podman/docker container)       │
+│  Trust: whatever identity the caller's kubeconfig holds                 │
+│                                                                         │
+│  [Cluster Admin]                                                        │
+│         │ CLI invocation (rhai-cli lint | migrate | version | ...)      │
+│         ▼                                                               │
+│  [rhai-cli / kubectl-odh]                                               │
+│  - Image: quay.io/rhoai/odh-cli-rhel10 (labels rhoai/rhai-cli-rhel9)    │
+│  - Runtime base: ose-cli-rhel9 (oc, kubectl, jq included)               │
+│  - Builder: ubi10/go-toolset 1.26.10, CGO_ENABLED=1,                    │
+│    GOEXPERIMENT=strictfipsruntime (possible RHEL10->RHEL9 ABI mismatch) │
+│  - Crypto policy: DEFAULT:PQ                                            │
+│  - ENTRYPOINT: /opt/rhai-cli/bin/rhai-cli                               │
+│  - Credentials: kubeconfig at /kubeconfig (KUBECONFIG env)              │
+│  - Exposed ports: none by default                                       │
+│                                                                         │
+│  [MCP SSE server] (hidden `mcp serve --transport sse`)                  │
+│  - Bind: 127.0.0.1:8080/TCP (configurable via --port)                   │
+│  - Protocol: HTTP   Encryption: None   Auth: NONE                       │
+│  - 12 tools, incl. mutating odh_migrate_run, odh_deps_install and       │
+│    Secret-reading odh_backup                                            │
+│  - RISK: any local process can drive cluster ops with user credentials  │
+│  - Default transport is stdio (no network listener)                     │
+│                                                                         │
+│  [Local filesystem]                                                     │
+│  - backup --output-dir (default stdout); migrate state dir              │
+│    /tmp/rhoai-upgrade-backup/...                                        │
+│  - Files mode 0644, dirs 0755                                           │
+│  - RISK: referenced Secrets written unredacted (--dependencies=true)    │
+│                                                                         │
+└────────┬───────────────────────────┬───────────────────────────┬────────┘
+         │                           │                           │
+         │ Port: 6443/TCP            │ Port: 443/TCP             │ Port: 443/TCP
+         │ Protocol: HTTPS / WSS     │ Protocol: HTTPS           │ Protocol: HTTPS
+         │ Encryption: TLS 1.2+      │ Encryption: TLS 1.2 min,  │ Encryption: TLS
+         │  (client-go; disabled if  │  CERT VERIFICATION        │  (system trust store)
+         │  --insecure-skip-tls-     │  DISABLED                 │ Auth: None
+         │  verify is set)           │  (InsecureSkipVerify)     │ When: only with
+         │ Auth: kubeconfig creds    │ Auth: Bearer token        │  `deps --refresh`
+         │  (bearer, client cert,    │  forwarded from kubeconfig│ Limits: pinned SHA,
+         │  OIDC)                    │ When: migrate TrustyAI    │  5 MB cap, 30 s timeout
+         │                           │  metrics restore          │
+         ▼                           ▼                           ▼
+┌──────────────────────────────────────────────────────┐ ┌────────────────────────┐
+│  OPENSHIFT CLUSTER                                   │ │  EXTERNAL SERVICES     │
+│                                                      │ │                        │
+│  [Kubernetes / OpenShift API server]                 │ │  [raw.githubusercontent│
+│  - Enforcement: kube-apiserver RBAC                  │ │   .com]                │
+│  - Operations: discovery, list/get (~75 GVRs),       │ │  - opendatahub-io/     │
+│    patch/create (DSC/DSCI, ISVC, ServingRuntime,     │ │    odh-gitops          │
+│    Kueue, RayCluster, DSP Roles,                     │ │  - values.yaml,        │
+│    StorageVersionMigration, Namespace,               │ │    Chart.yaml          │
+│    OperatorGroup, Subscription), SSAR create,        │ │  - Ref overridable via │
+│    CSV watch, log streaming, Secret reads            │ │    ODH_GITOPS_COMMIT   │
+│                                                      │ │                        │
+│  [TrustyAI Service Route]                            │ └────────────────────────┘
+│  - https://<route-host>/metrics/all/requests         │
+│  - https://<route-host>/metrics/.../request          │
+│  - RISK: MITM / spoofed Route can capture a          │
+│    cluster-admin bearer token                        │
+│                                                      │
+└──────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ServiceAccount, Role, ClusterRole or bindings are shipped.
+- Effective identity: the caller's kubeconfig user.
+- Required privileges: cluster-admin-equivalent for most migrate actions,
+  covering ODH (DSC/DSCI), KServe, Kueue, Ray, DSP Roles, OLM,
+  StorageVersionMigration and core resources (Namespace, ServiceAccount,
+  Secret, ConfigMap, PVC).
+- Pre-flight: SelfSubjectAccessReview (authorization.k8s.io, create), used
+  ONLY by the Kueue -> RHBOK migration (pkg/util/kube/rbac/check.go,
+  rhbok_preflight.go). Other actions find missing permissions as API errors
+  part-way through.
+- Safety gates: `migrate run --dry-run`; interactive confirmation (bypassed
+  by --yes); phased prepare/run so backups come before mutations.
+
+Authentication & Authorization:
+- Kubernetes API (6443/TCP, all methods): kubeconfig credential chain via
+  client-go -> enforced by kube-apiserver RBAC.
+- TrustyAI Route REST (GET, POST): forwarded Bearer token -> TrustyAI
+  service / Route; TLS verification skipped client-side.
+- MCP SSE (127.0.0.1:8080, GET, POST): no auth; loopback bind only.
+
+Service Mesh Configuration:
+- Not applicable (no in-cluster workload; no PeerAuthentication or
+  AuthorizationPolicy).
+
+Secrets:
+- kubeconfig (mounted file /kubeconfig) - cluster credentials, user-provided,
+  no rotation managed by the CLI.
+- Workload-referenced Secrets (any type) - read by `backup --dependencies`
+  (default true) and written unredacted to 0644 YAML files.
+
+FIPS / Crypto:
+- Konflux image: CGO_ENABLED=1, strictfipsruntime, dynamically linked
+  against OpenSSL (builder UBI 10, runtime RHEL 9 - possible ABI mismatch).
+- Goreleaser standalone binaries (linux/darwin/windows): CGO_ENABLED=0,
+  NOT FIPS-capable.
+- TLS: client-go defaults for kube API; custom tls.Config{MinVersion: TLS12,
+  InsecureSkipVerify: true} for TrustyAI
+  (pkg/migrate/actions/trustyai/metrics/http.go:58-66).
+
+Build Hermeticity:
+- Konflux: hermetic: true, prefetch rpm (rpms.lock.yaml, UBI 9 repos) +
+  gomod (go.sum); multi-arch x86_64, arm64.
+- Upstream Dockerfile (not used by RHOAI): downloads kubectl/oc with curl
+  from dl.k8s.io and mirror.openshift.com (non-hermetic).
+
+Key Security Findings:
+1. TLS verification disabled while sending a cluster-admin bearer token to
+   TrustyAI Routes.
+2. Backups write unredacted Secrets with world-readable file permissions.
+3. Hidden MCP SSE server exposes mutating tools on localhost without auth.
+4. Builder/runtime base mismatch (UBI 10 builder, RHEL 9 runtime) for a
+   dynamically linked FIPS binary.

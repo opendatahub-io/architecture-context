@@ -1,0 +1,105 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["External Client"]
+        RemoteSite["Remote AI Grid site<br/>grid-gateway"]
+    end
+
+    subgraph Delivery["DELIVERY (Cluster-admin)"]
+        Admin["ArgoCD / Helm / kubectl<br/>cluster-admin token"]
+    end
+
+    subgraph XKS["xKS CLUSTER (AKS / EKS / CoreWeave)"]
+        direction TB
+        IGW["inference-gateway<br/>Istio, LoadBalancer<br/>80/TCP HTTP plaintext<br/>443/TCP HTTPS TLS Terminate"]
+        MGW["maas-default-gateway<br/>Istio, LoadBalancer<br/>80/TCP HTTP plaintext<br/>443/TCP HTTPS TLS Terminate<br/>Kuadrant / Authorino"]
+        AuthGW["rh-ai-gateway (optional)<br/>443/TCP TLS, OIDC"]
+        subgraph NS_Op["Namespace: redhat-ods-operator"]
+            RHAI["rhai-operator<br/>SA: rhai-operator-controller-manager<br/>ClusterRole: cluster-admin-equivalent"]
+            WH["rhai-operator-webhook-service<br/>443/TCP → 9443 HTTPS<br/>cert-manager TLS"]
+            MET["metrics-service<br/>8080/TCP HTTP, no auth<br/>--metrics-secure=false"]
+        end
+        subgraph NS_CM["Namespace: rhai-cloudmanager-system"]
+            CM["provider-cloud-manager-operator<br/>metrics 0.0.0.0:8080 HTTP"]
+        end
+        subgraph NS_CMgr["Namespace: cert-manager"]
+            CA["rhai-ca secret<br/>rhai-ca-issuer ClusterIssuer"]
+        end
+        Hooks["Helm hook Jobs<br/>SA: rhai-post-install-hook"]
+        Pred["KServe predictor<br/>route-attached namespace"]
+        K8sX["Kubernetes API<br/>443/TCP"]
+    end
+
+    subgraph OCP["OPENSHIFT CLUSTER"]
+        direction TB
+        OLM["OLM + CatalogSources<br/>gRPC in-cluster"]
+        OAIGW["openshift-ai-inference Gateway<br/>443/TCP HTTPS TLS Terminate"]
+        OMGW["maas-default-gateway<br/>443/TCP TLS<br/>optional Route reencrypt + redirect"]
+        Authorino["Authorino<br/>clusterWide, optional service-ca TLS"]
+        subgraph NS_Grid["AI Grid namespace"]
+            GGW["grid-gateway<br/>ClusterIP 443 → 8443<br/>service-ca TLS, auth: none<br/>NetworkPolicy"]
+            PGW["grid-provider-gateway<br/>Route passthrough 443<br/>mTLS SPIFFE peer trust"]
+            PMET["praxis metrics<br/>9443/TCP TLS, SA token"]
+            ENR["grid-enrollment<br/>Route passthrough 443<br/>grid CA ECDSA P-256"]
+            PG[("PostgreSQL 16<br/>5432/TCP verify-full")]
+        end
+        MaaS["MaaS ingress"]
+        Prom["Prometheus<br/>redhat-ods-monitoring / UWM"]
+        K8sO["Kubernetes API<br/>443/TCP"]
+    end
+
+    subgraph ExtSvc["EXTERNAL SERVICES"]
+        Reg["registry.redhat.io / quay.io / ghcr.io<br/>443/TCP, rhai-pull-secret"]
+        OIDC["OIDC issuer<br/>443/TCP TLS verified"]
+        ACM["Red Hat ACM hub<br/>443/TCP"]
+    end
+
+    %% Delivery
+    Admin -->|HTTPS/443 TLS<br/>cluster-admin| K8sX
+    Admin -->|HTTPS/443 TLS<br/>cluster-admin| K8sO
+    K8sO -->|gRPC in-cluster| OLM
+
+    %% xKS control plane
+    Hooks -->|HTTPS/443 TLS<br/>hook SA token| K8sX
+    CM -->|HTTPS/443 TLS<br/>SA token| K8sX
+    RHAI -->|HTTPS/443 TLS<br/>SA token| K8sX
+    K8sX -->|HTTPS 443→9443 /convert<br/>cert-manager CA injected| WH
+    WH --- RHAI
+    MET --- RHAI
+    CM -->|issues webhook cert| CA
+
+    %% xKS data plane
+    Client -->|HTTPS/443 TLS 1.2+<br/>per HTTPRoute / Kuadrant| IGW
+    Client -.->|HTTP/80 PLAINTEXT<br/>no listener auth| IGW
+    Client -->|HTTPS/443 TLS| MGW
+    Client -.->|HTTP/80 PLAINTEXT| MGW
+    Client -->|HTTPS/443 OIDC| AuthGW
+    AuthGW -->|HTTPS/443 TLS<br/>OIDC client secret| OIDC
+    IGW -->|HTTP/HTTPS service port| Pred
+
+    %% OpenShift AI Grid
+    MaaS -->|HTTPS 443→8443<br/>TLS service-ca<br/>NetworkPolicy| GGW
+    GGW -->|HTTPS/443 mTLS<br/>grid site identity| RemoteSite
+    RemoteSite -->|HTTPS/443 mTLS passthrough<br/>SPIFFE peer trust| PGW
+    PGW -->|HTTPS/443 TLS service-ca<br/>Bearer grid-model-client-token| OAIGW
+    Prom -->|HTTPS/9443 TLS<br/>SA token| PMET
+    ENR -->|PostgreSQL/5432<br/>TLS verify-full, password| PG
+    ENR -->|HTTPS/443 TLS<br/>ManagedCluster enrollment| ACM
+    OMGW -->|ext-auth| Authorino
+
+    %% Images
+    XKS -.->|HTTPS/443 pull| Reg
+    OCP -.->|HTTPS/443 pull| Reg
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef delivery fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class Client,RemoteSite external
+    class Admin delivery
+    class IGW,MGW,AuthGW,OAIGW,OMGW,PGW,ENR ingress
+    class RHAI,WH,CM,CA,Hooks,Pred,K8sX,OLM,Authorino,GGW,PMET,PG,MaaS,Prom,K8sO internal
+    class MET risk
+    class Reg,OIDC,ACM externalservice

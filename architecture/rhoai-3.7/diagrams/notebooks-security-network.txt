@@ -1,0 +1,142 @@
+NOTEBOOKS (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/notebooks.md
+Scope: The notebooks repo ships container images and ImageStream manifests only.
+       It defines no Service, Route/HTTPRoute, NetworkPolicy, RBAC or Secret.
+       The Service, HTTPRoute, kube-rbac-proxy sidecar and NetworkPolicies
+       below are created by the ODH Notebook Controller (RHOAI 3.x pattern).
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [User Browser]                                                         │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS 1.2+                                          │
+│         │ Auth: OpenShift OAuth session                                 │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform data-science gateway)                                │
+│                                                                         │
+│  [Gateway HTTPRoute] (controller-created per workbench)                 │
+│  - Path: /notebook/<ns>/<name>                                          │
+│  - TLS Mode: SIMPLE (edge at gateway, re-encrypt to 8443)               │
+│         │                                                               │
+│         │ Port: 8443/TCP                                                │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (OpenShift service-CA cert)                   │
+│         │ Auth: Bearer token                                            │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  WORKBENCH POD (Namespace: <user data science project>)                 │
+│  ServiceAccount: controller-assigned                                    │
+│                                                                         │
+│  [kube-rbac-proxy sidecar]  Service <notebook>-kube-rbac-proxy          │
+│  - Port: 8443/TCP HTTPS (ClusterIP)                                     │
+│  - AuthN: OpenShift token; AuthZ: SubjectAccessReview on the Notebook   │
+│  - ONLY authentication point for the workbench                          │
+│         │                                                               │
+│         │ Port: 8888/TCP                                                │
+│         │ Protocol: HTTP                                                │
+│         │ Encryption: None (pod-local)                                  │
+│         │ Auth: None                                                    │
+│         ▼                                                               │
+│  ┌─── Jupyter / universal image ─────────────────────────────────────┐  │
+│  │ [JupyterLab] start-notebook.sh   Service <notebook> 8888/TCP      │  │
+│  │ - Bind: all interfaces (--ServerApp.ip=""), allow_origin="*"      │  │
+│  │ - Token disabled via controller-injected NOTEBOOK_ARGS            │  │
+│  │ - /api/kernels/ read by notebook-controller culler                │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  ┌─── code-server image ─────────────────────────────────────────────┐  │
+│  │ [nginx] 8888/TCP HTTP, no auth                                    │  │
+│  │    │ /codeserver/ ──► [code-server] 8787/TCP HTTP+WS              │  │
+│  │    │                   bind 0.0.0.0 (or [::]), --auth none        │  │
+│  │    │ /api/kernels/ ──► [httpd] 8080/TCP HTTP, no auth             │  │
+│  │                          └► access.cgi ──► code-server /healthz   │  │
+│  │                              (8787/TCP HTTP, no auth)             │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│                                                                         │
+│  !! Ports 8888, 8787 and 8080 listen unauthenticated on the pod IP.     │
+│  !! Any pod-network path to them bypasses kube-rbac-proxy unless the    │
+│  !! controller-created NetworkPolicy blocks it.                         │
+│  !! (docs/security/workbench-trust-boundaries.md)                       │
+│                                                                         │
+│  [che-code] (in development, NOT shipped in RHOAI 3.7)                  │
+│  - 127.0.0.1:3100, --without-connection-token, behind nginx             │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL                                                       │
+│                                                                         │
+│  [Notebook Controller culler] ──► workbench 8888/TCP /api/kernels/      │
+│                                   HTTP, no encryption, no auth          │
+│                                                                         │
+│  [Workbench (Elyra / KFP SDK)] ──► [Data Science Pipelines API]         │
+│         Port: 8443/TCP (or 443/TCP), HTTPS                              │
+│         Encryption: TLS (controller-mounted CA bundle at                │
+│                     /etc/pki/tls/custom-certs/ca-bundle.crt)            │
+│         Auth: Bearer token (DSPA secret at /opt/app-root/runtimes/)     │
+│                                                                         │
+│  [Workbench (oc, kubernetes, codeflare-sdk)] ──► [Kubernetes API]       │
+│         Port: 6443/TCP, HTTPS, TLS, Pod SA / user token                 │
+│                                                                         │
+│  [DSP / Argo] ──► [Pipeline runtime pod: bootstrapper.py] (Pod SA)      │
+│         │                                                               │
+│         │ Port: 443/TCP (or custom)                                     │
+│         │ Protocol: HTTPS, or HTTP if --cos-endpoint scheme is http://  │
+│         │ Encryption: TLS only when endpoint is https                   │
+│         │ Auth: AWS_ACCESS_KEY_ID/SECRET or AWS_ROLE_ARN + web identity │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                      │
+│                                                                         │
+│  [S3-compatible object storage]                                         │
+│  - Purpose: Elyra pipeline artifacts, user data                         │
+│  - 443/TCP HTTPS (HTTP allowed per endpoint scheme)                     │
+│                                                                         │
+│  [registry.redhat.io/rhoai/*]                                           │
+│  - OpenShift ImageStream import, 443/TCP HTTPS, cluster pull secret     │
+│                                                                         │
+│  [Public package indexes / Git hosts]                                   │
+│  - 443/TCP HTTPS (SSH 22 for git), user-initiated, user creds           │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Image Delivery (control plane):
+- RHOAI operator ──► Kubernetes API 6443/TCP HTTPS TLS (Operator SA):
+  applies manifests/rhoai/base (21 ImageStreams, notebook-image-params,
+  notebook-image-commithash ConfigMaps)
+- ODH Dashboard ──► Kubernetes API 6443/TCP HTTPS TLS (Dashboard SA):
+  lists ImageStreams labelled opendatahub.io/notebook-image
+
+RBAC Summary:
+- The repo defines NO Roles, ClusterRoles, RoleBindings or ServiceAccounts.
+- Workbench pods run with the ServiceAccount assigned by the notebook controller.
+- Access control: kube-rbac-proxy performs a SubjectAccessReview against the
+  Notebook resource for each user request.
+- The workbench SA token is available to user code (K8s API calls as pod SA).
+
+Service Mesh Configuration:
+- None defined in this repo. No PeerAuthentication or AuthorizationPolicy.
+- Network isolation relies on controller-created NetworkPolicies.
+
+Secrets (all provisioned by the platform, none in repo manifests):
+- DSPA connection secret (Opaque) - mounted at /opt/app-root/runtimes/,
+  Elyra pipeline endpoint and credentials; ODH Notebook Controller; no rotation
+- Object storage credentials (Opaque, Data Connection) - AWS_ACCESS_KEY_ID /
+  AWS_SECRET_ACCESS_KEY env; Dashboard connections / user; no rotation
+- kube-rbac-proxy TLS cert (kubernetes.io/tls) - sidecar HTTPS;
+  OpenShift service-CA; auto-rotated
+
+Crypto / FIPS Notes:
+- No in-container TLS server; all IDE listeners are plaintext HTTP.
+- mongocli built CGO_ENABLED=1 -tags strictfipsruntime (dynamic link).
+- compat-openssl11 installed for openshift-clients (check-payload).
+- pycryptodome present (bundles non-FIPS primitives).
+- che-code loads bundled libssl/libcrypto via LD_LIBRARY_PATH (in development).
+- Plaintext S3 possible when the endpoint scheme is http://.
+
+Supply Chain:
+- All 15 RHOAI Konflux pipelines are hermetic: true (Hermeto prefetch of RPMs,
+  hash-pinned pip wheels from packages.redhat.com public-rhai index, gomod,
+  generic/npm artifacts).
+- Final install uses uv pip --no-index --no-verify-hashes; hash integrity
+  is enforced at Hermeto prefetch time.

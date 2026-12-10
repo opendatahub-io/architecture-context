@@ -1,0 +1,109 @@
+llm-d-inference-payload-processor (IPP) - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d-inference-payload-processor.md (commit 373c6b2, chart 0.2.0)
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [Inference Client]                                                     │
+│         │                                                               │
+│         │ Port: 443/TCP (Gateway-defined)                               │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (terminated at Gateway)                       │
+│         │ Auth: Gateway-defined (IPP does not authenticate clients)     │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS - Platform Inference Gateway                                   │
+│                                                                         │
+│  [Inference Gateway - Envoy (Istio Gateway or GKE gateway)]             │
+│  - Gateway name: inference-gateway (chart default)                      │
+│  - Istio: EnvoyFilter ext_proc, INSERT_FIRST,                           │
+│           failure_mode_allow: false (IPP is a hard dependency)          │
+│  - GKE:   GCPRoutingExtension, FullDuplexStreamed, 1s timeout           │
+│         │                                                               │
+│         │ Port: 9004/TCP                                                │
+│         │ Protocol: gRPC bidi stream (HTTP/2, ALPN h2),                 │
+│         │           ext_proc v3 FULL_DUPLEX_STREAMED                    │
+│         │ Encryption: TLS, ephemeral self-signed cert;                  │
+│         │             DestinationRule SIMPLE, insecureSkipVerify: true  │
+│         │             (encrypted, server NOT authenticated)             │
+│         │ Auth: None (no client cert, no interceptors)                  │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (no NetworkPolicy / AuthorizationPolicy shipped)      │
+│                                                                         │
+│  [payload-processor Pod]                                                │
+│  - Namespace: Helm release namespace (one Deployment per Gateway)       │
+│  - ServiceAccount: <name>-<release>                                     │
+│  - Image: ghcr.io/llm-d/llm-d-inference-payload-processor:v0.1.0        │
+│  - Base: gcr.io/distroless/static:nonroot, UID 65532                    │
+│  - Replicas: 1 (no PDB, anti-affinity, requests/limits, probes)         │
+│  - Listeners:                                                           │
+│      9004/TCP gRPC ext-proc   TLS self-signed (RSA-4096, 10y) / none    │
+│                               with --secure-serving=false; no auth      │
+│      9005/TCP gRPC health     plaintext, no auth                        │
+│      9090/TCP HTTP metrics    plaintext; TokenReview+SAR filter         │
+│               + pprof         (default on); pprof enabled by default    │
+│  - Service (Helm): ClusterIP, 9004/TCP only, appProtocol HTTP2          │
+│  - Service (dev):  NodePort 9004 and 9090 (nodePort 30090),             │
+│                    TLS and metrics auth disabled                        │
+│                                                                         │
+│  Inbound callers:                                                       │
+│    Gateway ──── 9004/TCP gRPC TLS (unverified), no auth                 │
+│    Any pod ──── 9004/TCP gRPC, unauthenticated (relies on placement)    │
+│    kubelet/GKE ─ 9005/TCP gRPC plaintext, no auth                       │
+│    Prometheus ── 9090/TCP HTTP plaintext, Bearer → TokenReview/SAR      │
+│         │                                                               │
+│         │ Gateway then routes by X-Gateway-Model-Name /                 │
+│         │ X-Gateway-Base-Model-Name to HTTPRoute → InferencePool        │
+│         │ Port: 8000/TCP (typical), HTTP, Gateway/mesh-defined          │
+│         ▼                                                               │
+│  [llm-d-router EPP] → [Model server pods (vLLM)]                        │
+│         │                                                               │
+├─────────┼───────────────────────────────────────────────────────────────┤
+│  EGRESS FROM payload-processor                                          │
+│                                                                         │
+│  [Kubernetes API]                                                       │
+│  - Port: 6443/TCP, HTTPS/WSS, TLS 1.2+                                  │
+│  - Auth: ServiceAccount token                                           │
+│  - Purpose: ConfigMap watch (ipp-managed=true); TokenReview/SAR         │
+│                                                                         │
+│  [OTLP trace collector] (optional, --tracing)                           │
+│  - Port: 4317/TCP, gRPC                                                 │
+│  - Encryption: None (otlptracegrpc.WithInsecure)                        │
+│  - Auth: None                                                           │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- Role <name>-<release>-configmap-reader (Helm default, namespaced)
+  - API Groups: "" | Resources: configmaps | Verbs: get, list, watch
+  - Bound via RoleBinding <name>-<release> → SA <name>-<release>
+- ClusterRole payload-processor-configmap-reader (Helm, multiNamespace: true)
+  - API Groups: "" | Resources: configmaps | Verbs: get, list, watch (cluster-wide)
+  - Bound via ClusterRoleBinding payload-processor-configmap-reader → SA <name>-<release>
+- ClusterRole payload-processor-auth-reviewer (dev, deploy/components/ipp)
+  - API Groups: "" | Resources: configmaps | Verbs: get, list, watch
+    (name is misleading: no auth-review permissions)
+  - Bound via ClusterRoleBinding payload-processor-auth-reviewer-binding → SA payload-processor
+- GAP: no role grants tokenreviews/create or subjectaccessreviews/create,
+  which the default metrics auth filter needs.
+
+Service Mesh / Proxy Configuration:
+- Istio EnvoyFilter: ext_proc on Gateway, failure_mode_allow: false
+- Istio DestinationRule: tls.mode SIMPLE, insecureSkipVerify: true
+- No PeerAuthentication / AuthorizationPolicy shipped
+- GKE: GCPRoutingExtension (1s timeout) + gRPC HealthCheckPolicy on 9005
+
+Secrets:
+- None mounted. The ext-proc TLS key pair is generated in memory at startup
+  (RSA-4096, 10-year validity, Org "Inference Ext") and replaced on each restart.
+- CertReloader for mounted tls.crt/tls.key exists but is unused (dead code).
+
+TLS / Crypto:
+- crypto/tls Go defaults: no MinVersion (effective TLS 1.2-1.3), no cipher list
+- Static pure-Go crypto (CGO_ENABLED=0, no strictfipsruntime): fails FIPS check-payload
+
+Multi-Tenancy Risks:
+- Unauthenticated ext-proc: any pod that can reach :9004 can invoke it
+- multiNamespace: true lets any namespace inject adapter→base-model mappings
+  by labeling a ConfigMap inference.llm-d.ai/ipp-managed=true (influences routing)
+- In-memory state (session, cost, in-flight) shared across all callers of a Gateway

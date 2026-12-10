@@ -1,0 +1,120 @@
+training-hub - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/training-hub.md (commit a0901a5, v0.12.1-1)
+
+SCOPE: training-hub is a pip-installed Python library + `thub` CLI. It defines
+NO listeners, Services, Ingress, Routes, NetworkPolicies, CRDs, RBAC or images.
+Every connection below is CLIENT EGRESS from the pod that hosts it.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER - user namespace (tenant boundary inherited from host pod)     │
+│                                                                         │
+│  [TrainJob pod / Workbench pod]  (Kubeflow Trainer host - inferred)     │
+│  - Process: training-hub launcher + torchrun worker subprocesses        │
+│  - Env in:  PET_*, WORLD_SIZE, LOCAL_RANK, NODE_RANK, MASTER_ADDR/PORT  │
+│  - Signals: SIGTERM -> flag only; all-reduce MAX at next step boundary  │
+│  - Inbound ports: NONE opened by training-hub                           │
+│     │                                                                   │
+│     │ File I/O (local)                                                  │
+│     │ Encryption: None                                                  │
+│     │ Auth: Filesystem permissions                                      │
+│     ▼                                                                   │
+│  [ckpt_output_dir - PVC]                                                │
+│  - training_hub_callbacks.json (mode 0600, base64 class source)         │
+│      -> read via TRAINING_HUB_CALLBACKS_PATH, exec() in every worker    │
+│  - verl: ckpt_output_dir prepended to PYTHONPATH (agent-loop module)    │
+│  - checkpoints, training_metrics.jsonl, verl_training.log               │
+│  !! Write access to this dir (or control of the env var) = code exec    │
+│     in all training workers. Matters for shared/writable PVCs.          │
+│                                                                         │
+│  [TrainJob pod] ◄──────────────────────────────► [Peer TrainJob pods]   │
+│     Port: user-defined (e.g. 29500/TCP) MASTER_ADDR:MASTER_PORT/rdzv    │
+│     Protocol: TCP c10d rendezvous / NCCL / Gloo collectives             │
+│     Encryption: NONE                                                    │
+│     Auth: NONE                                                          │
+│     Mitigation: platform NetworkPolicy only (not provided here)         │
+│     │                                                                   │
+│     │ Egress (see below)                                                │
+│     ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL / PLATFORM SERVICES                                           │
+│                                                                         │
+│  [Object storage - S3 / MinIO / ODF / GCS / Azure (fsspec URI)]         │
+│  - Port: 443/TCP (endpoint-defined via AWS_ENDPOINT_URL_S3 /            │
+│          AWS_ENDPOINT_URL / AWS_S3_ENDPOINT)                            │
+│  - Protocol: HTTPS (or HTTP if endpoint says so)                        │
+│  - Encryption: TLS per endpoint (botocore defaults)                     │
+│  - Auth: AWS credential chain / cloud SDK credentials                   │
+│  - Purpose: checkpoint mirror (node 0 / local rank 0 only, 4 upload     │
+│    workers, 3 retries, .upload_complete written last) and restore       │
+│    (only marked-complete prefixes); write/read probe at train() start   │
+│                                                                         │
+│  [Hugging Face Hub - huggingface.co]                                    │
+│  - Port: 443/TCP   Protocol: HTTPS   Encryption: TLS (system trust)     │
+│  - Auth: optional HF token (env)                                        │
+│  - Purpose: model / tokenizer / dataset download                        │
+│  - trust_remote_code: available, default False                          │
+│                                                                         │
+│  [OpenAI-compatible LLM API - vLLM / model serving (api_base, litellm)] │
+│  - Port: 443/TCP or endpoint-defined   Protocol: HTTPS/HTTP             │
+│  - Encryption: per endpoint                                             │
+│  - Auth: Bearer OPENAI_API_KEY ("dummy" if absent and api_base given;   │
+│          process-global env mutated then restored)                      │
+│  - Purpose: GEPA prompt optimization                                    │
+│                                                                         │
+│  [MLflow tracking server - MLFLOW_TRACKING_URI]                         │
+│  - Port: endpoint-defined   Protocol: HTTP/HTTPS                        │
+│  - Encryption: per URI      Auth: MLflow client auth (env)              │
+│  - Purpose: metrics / experiments; MLflowGEPA backend                   │
+│                                                                         │
+│  [Weights & Biases] (optional)                                          │
+│  - Port: 443/TCP   Protocol: HTTPS   Encryption: TLS                    │
+│  - Auth: WANDB_API_KEY                                                  │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Internal (no network, in-pod):
+- SFT / OSFT: run_training() in instructlab-training / mini-trainer spawns
+  torchrun subprocesses.
+- LoRA (Unsloth): in caller's process under external torchrun/Accelerate.
+- GRPO verl: subprocess.Popen(verl, Hydra CLI); verl runs vLLM rollout
+  (in-process / Ray); stdout parsed into training_metrics.jsonl.
+- GRPO ART: ART LocalBackend with embedded vLLM; in-process OpenAI client.
+- GEPA: CPU-only; litellm HTTP to the LLM API above.
+
+RBAC Summary:
+- ClusterRoles / Roles / Bindings: NONE shipped.
+- training-hub does not call the Kubernetes API. The host pod's
+  ServiceAccount is platform-managed (Kubeflow Trainer / Workbench).
+
+Service Mesh Configuration:
+- None defined. No PeerAuthentication / AuthorizationPolicy.
+- torch.distributed traffic is plaintext and unauthenticated.
+
+Secrets (all consumed from environment; none created; no auto-rotation):
+- OPENAI_API_KEY (env var) - GEPA LLM key via litellm; dummy fallback
+  (algorithms/gepa.py:64-97)
+- WANDB_API_KEY (env var) - W&B logging; gates ART wandb stub
+  (algorithms/lora_grpo.py:90)
+- AWS credentials (env / mounted files via botocore/s3fs) - S3 checkpoint
+  storage; typically from a data connection Secret
+- HF token (env var) - gated model downloads (transitive)
+
+Cryptography / FIPS:
+- No direct TLS/ssl/hashlib usage in src/; TLS via requests/urllib3/
+  aiohttp/botocore -> Python ssl -> OpenSSL. No verify=False found.
+- Min/Max TLS, ciphers: not set (library defaults).
+- FIPS posture inherited entirely from the consuming runtime image.
+
+Code-execution paths to review:
+1. exec() of serialized callback source from training_hub_callbacks.json
+   (adapters/serialize.py:70-92, 152-161)
+2. ckpt_output_dir on PYTHONPATH for verl subprocess
+   (algorithms/lora_grpo_verl.py:1123-1150)
+3. thub CLI dotted-path importlib.import_module() for callable params
+   (cli.py:428-447)
+4. trust_remote_code (default False)
+
+Supply chain:
+- Lower-bound-only dependency ranges; no lock file, no Dockerfile.
+- litellm 1.82.7 / 1.82.8 / 1.107.0 excluded (known compromised).
+- PyPI Trusted Publishing (OIDC) + sigstore signing (signatures stripped
+  before upload); harden-runner in audit mode.
