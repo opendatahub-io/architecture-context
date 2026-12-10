@@ -1,0 +1,112 @@
+model-metadata-collection — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/model-metadata-collection.md
+Commit: 14dc912762cf97e637422c1f95037b69b0603534
+
+KEY FACT: The shipped image has NO network surface. It runs `sleep infinity`,
+exposes no ports (io.openshift.expose-services=""), contains no binaries and
+holds no credentials. All network activity happens at BUILD TIME in the
+offline Go tooling run by maintainers / CI.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  BUILD-TIME ZONE (developer workstation / CI — NOT shipped)             │
+│                                                                         │
+│  Credentials (env / .env / file):                                       │
+│    HF_TOKEN, GITHUB_TOKEN, registry --authfile                          │
+│                                                                         │
+│  [model-extractor]             [serving-runtime-catalog]                │
+│  - Go net/http, 30s timeout    - shells out to skopeo v1.22.0,          │
+│  - system trust store            cosign v3.0.5, kustomize v5.8.1        │
+│  - no InsecureSkipVerify       - --authfile for registry auth           │
+│         │                               │                               │
+│         │ Port: 443/TCP                 │ Port: 443/TCP                 │
+│         │ Protocol: HTTPS               │ Protocol: HTTPS               │
+│         │ Encryption: TLS (Go default)  │ Encryption: TLS               │
+│         │ Auth: see per-destination     │ Auth: --authfile              │
+│         ▼                               ▼                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet, egress only)                              │
+│                                                                         │
+│  [huggingface.co]                                                       │
+│  - 443/TCP HTTPS, TLS                                                   │
+│  - Auth: Bearer HF_TOKEN (optional)                                     │
+│  - Purpose: collections, model metadata, README                         │
+│                                                                         │
+│  [registry.redhat.io]                                                   │
+│  - 443/TCP HTTPS (OCI distribution), TLS                                │
+│  - Auth: containers/image credential discovery, or anonymous;           │
+│          raw v2 manifest GET is UNAUTHENTICATED (registry.go:271),      │
+│          silently falls back to nil timestamps on auth failure          │
+│  - skopeo / cosign: --authfile                                          │
+│  - Purpose: ModelCar manifests/layers, MCP image metadata,              │
+│             controller source images, SPDX SBOM attestations            │
+│                                                                         │
+│  [api.github.com, raw.githubusercontent.com]                            │
+│  - 443/TCP HTTPS, TLS                                                   │
+│  - Auth: Bearer GITHUB_TOKEN (optional)                                 │
+│  - Purpose: agent.yaml / README from agentic-starter-kits               │
+│         │                                                               │
+│         │ Generated YAML written to data/ and committed (reviewed diffs)│
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  SUPPLY CHAIN                                                           │
+│                                                                         │
+│  [Git repo: data/*.yaml]                                                │
+│         │                                                               │
+│         ▼                                                               │
+│  [Konflux pipeline (rhoai-tenant)]                                      │
+│  - hermetic: true, prefetch gomod (no Go compiled in image)             │
+│  - Base: ubi10/ubi-minimal:10.2 (digest-pinned)                         │
+│  - Arches: x86_64, ppc64le, s390x, arm64; source image produced         │
+│         │                                                               │
+│         │ Port: 443/TCP, HTTPS, TLS, Auth: Pipeline SA                  │
+│         ▼                                                               │
+│  [quay.io/rhoai/odh-model-metadata-collection-rhel10]                   │
+│         │                                                               │
+│         │ Build nudge → rhods-operator (build/operator-nudging.yaml)    │
+│         │ Image pull by cluster                                         │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  OPENSHIFT CLUSTER (no network surface for this component)              │
+│                                                                         │
+│  [rhods-operator / model-registry-operator]                             │
+│  - Deploys pod using the image (pod spec defined by consumer)           │
+│         │                                                               │
+│         ▼                                                               │
+│  [Catalog data container]                                               │
+│  - UBI 10 minimal, UID 1001, CMD ["sleep", "infinity"]                  │
+│  - VOLUME /app/data (files chmod 644, owned by 1001)                    │
+│  - Ports: NONE   Service: NONE   Ingress: NONE   Egress: NONE           │
+│         │                                                               │
+│         │ Volume mount / file copy (no network)                         │
+│         ▼                                                               │
+│  [Model catalog / serving runtime loader]                               │
+│  - Reads /app/data/*.yaml                                               │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- None. The repository defines no ClusterRoles, Roles, RoleBindings or
+  ServiceAccounts. Access to the catalog files is governed by the consuming
+  operator's pod spec and Kubernetes volume access.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication or AuthorizationPolicy (no listener).
+
+Secrets (build-time only, never in the image):
+- HF_TOKEN (env / .env) - HuggingFace API auth - Developer / CI - no rotation
+- GITHUB_TOKEN (env / .env) - GitHub API auth - Developer / CI - no rotation
+- Registry authfile (--authfile) - skopeo / cosign auth to registry.redhat.io
+- QUAY_USERNAME / QUAY_PASSWORD (GitHub Actions secret) - push upstream ODH
+  image to quay.io/opendatahub
+
+FIPS / Crypto:
+- Image contains no executable application code; OpenSSL inherited from UBI 10.
+- Tooling: Go stdlib crypto/sha256 only (content digests, name hashing).
+- No custom tls.Config; system trust store; no insecure-registry flags.
+
+Supply-chain observations:
+- Embedded runtime templates pin images to registry.redhat.io/rhoai/, rhaii/,
+  rhaii-early-access/, rhaii-fast/ (prefix-enforced by generator).
+- rhoai-3.7 branch still ships RHOAI 3.6-EA runtime metadata
+  (minimumRHOAIVersion "3.6", techPreview).
+- Upstream Dockerfile uses floating ubi9-micro:latest; Konflux build is
+  digest-pinned.

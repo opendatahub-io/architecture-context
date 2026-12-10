@@ -1,0 +1,134 @@
+llm-d Planner - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-planner.md (commit e0e005c, branch main)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Browser]                              [External API Client]                │
+│      │                                          │                            │
+│      │ Port: 443/TCP                            │ Port: 443/TCP              │
+│      │ Protocol: HTTPS                          │ Protocol: HTTPS            │
+│      │ Encryption: TLS (router default cert)    │ Encryption: TLS            │
+│      │ Auth: NONE                               │ Auth: NONE                 │
+│      ▼                                          ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                  │
+│                                                                              │
+│  [Route: planner]  → svc/ui:8501        [Route: planner-backend] → svc/backend:8000
+│  - TLS: edge termination                - TLS: edge termination              │
+│  - insecureEdgeTerminationPolicy:       - insecureEdgeTerminationPolicy:     │
+│    Redirect                               Redirect                           │
+│  - No oauth-proxy / kube-rbac-proxy     - Backend API exposed DIRECTLY       │
+│      │                                          │                            │
+│      │ Port: 8501/TCP                           │ Port: 8000/TCP             │
+│      │ Protocol: HTTP + WebSocket               │ Protocol: HTTP             │
+│      │ Encryption: NONE (plaintext)             │ Encryption: NONE           │
+│      │ Auth: NONE                               │ Auth: NONE                 │
+│      ▼                                          ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: planner  (no NetworkPolicy, no service mesh, single tenant)     │
+│                                                                              │
+│  [ui]  Streamlit                                                             │
+│  - Service: ui ClusterIP 8501/TCP                                            │
+│  - ServiceAccount: default                                                   │
+│  - securityContext: none (image runs as root)                                │
+│  - Image: quay.io/llm-d-planner/llm-d-planner-ui:latest                      │
+│      │                                                                       │
+│      │ Port: 8000/TCP  Protocol: HTTP  Encryption: NONE                      │
+│      │ Auth: NONE (X-Admin-Password header for DB upload/reset only)         │
+│      ▼                                                                       │
+│  [backend]  FastAPI / uvicorn --workers 2, replicas: 1                       │
+│  - Service: backend ClusterIP 8000/TCP                                       │
+│  - ServiceAccount: planner-backend                                           │
+│  - securityContext: runAsNonRoot (UID 1001), seccomp RuntimeDefault,         │
+│    capabilities drop ALL                                                     │
+│  - CORS: allow_origins=* with allow_credentials=True                         │
+│  - Image: quay.io/llm-d-planner/llm-d-planner-backend:latest                 │
+│  - Storage: PVC planner-data-pvc (1Gi RWO) → /app/db/planner.db (SQLite WAL) │
+│  - Mounts: ConfigMap planner-service-ca → /etc/pki/service-ca                │
+│      │                                                                       │
+│      │ Port: 11434/TCP  Protocol: HTTP  Encryption: NONE  Auth: NONE         │
+│      ▼                                                                       │
+│  [ollama]  (default LLM provider; skipped if LLM_PROVIDER != ollama)         │
+│  - Service: ollama ClusterIP 11434/TCP                                       │
+│  - ServiceAccount: default; securityContext: none                            │
+│  - Resources: 1 nvidia.com/gpu, PVC 20Gi                                     │
+│  - Image: ollama/ollama:latest; pulls granite3.3:2b at startup               │
+│      │                                                                       │
+│      │ Port: 443/TCP  HTTPS  TLS  Auth: none → registry.ollama.ai            │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER-INTERNAL PLATFORM SERVICES (backend egress)                         │
+│                                                                              │
+│  [Model Catalog]  model-catalog.rhoai-model-registries.svc                   │
+│  - Port: 8443/TCP  Protocol: HTTPS                                           │
+│  - Encryption: TLS, verified against OpenShift service-CA                    │
+│    (MODEL_CATALOG_VERIFY_SSL=false disables verification)                    │
+│  - Auth: Bearer (MODEL_CATALOG_TOKEN or projected SA token)                  │
+│  - NetworkPolicy in rhoai-model-registries admits planner backend on 8443    │
+│    (applied only when CLUSTER_ADMIN=true)                                    │
+│  - Used only when PLANNER_BENCHMARK_SOURCE=model_catalog                     │
+│                                                                              │
+│  [Kubernetes API]  kubernetes.default.svc                                    │
+│  - Port: 443/TCP (6443/TCP on nodes)  Protocol: HTTPS  Encryption: TLS       │
+│  - Auth: SA token planner-backend                                            │
+│  - Granted: nodes:list (GPU detection)                                       │
+│  - Attempted via kubectl (NOT granted, kubectl not in image):                │
+│    namespace create, apply caller YAML, InferenceService/pod get/list/delete │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet egress from backend, all 443/TCP HTTPS TLS)     │
+│                                                                              │
+│  [Vertex AI - *-aiplatform.googleapis.com]   Auth: GCP ADC (SA JSON)         │
+│  [OpenAI-compatible - OPENAI_BASE_URL]       Auth: Bearer API key            │
+│  [huggingface.co]                            Auth: optional HF_TOKEN         │
+│  [artificialanalysis.ai]                     Auth: optional AA_API_KEY       │
+│  TLS: library defaults (no min version / cipher overrides); certifi/system CA│
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Exposed Endpoints (backend, 8000/TCP, HTTP, edge TLS via Route):
+- All /api/v1/* and /health: NO authentication
+- High-risk unauthenticated endpoints:
+  - POST /api/v1/deploy-bundle-to-cluster  - kubectl apply of caller YAML into
+    caller-chosen namespace
+  - DELETE /api/v1/deployments/{id}        - delete InferenceService
+  - PUT /api/v1/deployment-mode            - global state change
+  - PUT /api/v1/quality/auto-update        - global state change
+  - POST /api/v1/quality/refresh           - triggers external fetches
+  - POST /api/v1/model-info                - fetch uses server HF_TOKEN
+- Shared-secret guarded (only if DB_ADMIN_PASSWORD set; header X-Admin-Password,
+  hmac.compare_digest):
+  - POST /api/v1/db/upload-benchmarks, /api/v1/db/reset, /api/v1/db/verify-admin
+
+RBAC Summary:
+- ClusterRole: planner-gpu-reader
+  - API Groups: "" (core)
+  - Resources: nodes
+  - Verbs: list
+- ClusterRoleBinding: planner-gpu-reader → SA planner/planner-backend
+- ui and ollama use namespace default ServiceAccount (no extra RBAC)
+- GAP: no RBAC for kubectl deploy/status/delete paths. If broad RBAC is
+  granted later, the unauthenticated API becomes a cluster privilege-escalation
+  path.
+
+Service Mesh Configuration:
+- None (no PeerAuthentication, AuthorizationPolicy or sidecars)
+- NetworkPolicy: only in rhoai-model-registries (ingress to Model Catalog from
+  planner backend pods on 8443/TCP). Planner namespace itself is unprotected.
+
+Secrets:
+- planner-secrets (Opaque) - keys: hf-token, model-catalog-token,
+  vertex-project-id, vertex-region, gcp-credentials-json, openai-api-key,
+  openai-base-url, db-admin-password (all optional). Provisioned by
+  deploy-all.sh via sed injection / oc patch. No rotation.
+- Projected SA token (planner-backend) - Model Catalog bearer fallback and
+  Kubernetes API auth. Kubelet-rotated.
+- planner-service-ca (ConfigMap) - CA bundle injected by OpenShift service-ca
+  operator. Operator-managed rotation.
+- GCP credentials temp file (/tmp/gcp-creds-*.json) - written at runtime by
+  vertex_client.py from GCP_CREDENTIALS_JSON. No rotation.
+
+Crypto / FIPS:
+- No server-side TLS in pods (Route edge termination only)
+- Images: Debian python:3.15-slim (non-UBI, non-FIPS OpenSSL)
+- No Konflux, check-payload, or hermetic build; uv.lock gitignored

@@ -1,0 +1,100 @@
+kv-cache-evictor - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kv-cache-evictor.md
+Image:  quay.io/rhoai/odh-llm-d-kv-pvc-evictor-rhel9:rhoai-3.7 (binary: pvc-evictor)
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  No exposure. No Ingress, Route or Gateway is defined.                  │
+│  No egress: the evictor makes no outbound network connections.          │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - Namespace: workload namespace                       │
+│  (Kustomize default: llm-d-cache; no service mesh configuration)        │
+│                                                                         │
+│  [vLLM serving Pods] (llm-d / KServe LLMInferenceService)               │
+│         │                                                               │
+│         │ Interface: Filesystem (block / NFS / CSI)                     │
+│         │ Operation: write <model>_r<rank>/<hex>/<block>/*.bin          │
+│         │ Encryption: per storage backend                               │
+│         │ Auth: POSIX permissions                                       │
+│         ▼                                                               │
+│  [Cache PVC: kv-cache-pvc] (RWX shared, or local SSD)                   │
+│  - Mount path: /kv-cache  (PVC_MOUNT_PATH)                              │
+│  - Cache dir:  kv/model-cache/models (CACHE_DIRECTORY, no abs / ..)     │
+│         ▲                                                               │
+│         │ Interface: syscalls statfs, stat, readdir, unlink, rmdir      │
+│         │ Also reads <model>/config.json (model_name)                   │
+│         │ Encryption: n/a (local I/O)                                   │
+│         │ Auth: POSIX, UID 65532 must be able to delete vLLM files      │
+│         │       (fsGroup / permissions set by the deployer)             │
+│         │                                                               │
+│  [kv-cache-evictor] (standalone Deployment, 1 replica, Recreate;        │
+│                      or sidecar container inside the vLLM Pod)          │
+│  - User: 65532:65532, runAsNonRoot: true                                │
+│  - seccompProfile: RuntimeDefault, allowPrivilegeEscalation: false      │
+│  - capabilities.drop: [ALL]; readOnlyRootFilesystem: NOT set            │
+│  - automountServiceAccountToken: false                                  │
+│  - No HTTP, health, readiness or metrics endpoints; no probes           │
+│  - Resources: unset by default                                          │
+│         │                                                               │
+│         │ OPTIONAL (only when STORAGE_EVENTS_ENDPOINT is set)           │
+│         │ Bind: ZMQ PUB socket.Listen, e.g. tcp://*:5570                │
+│         ▼                                                               │
+│  [Service: <release>-kv-cache-evictor-events] (Helm standalone only)    │
+│  - Type: ClusterIP (configurable), Port 5570/TCP -> containerPort events│
+│  - Sidecar mode: port must be exposed through the vLLM Pod              │
+│  - Kustomize standalone: no Service created                             │
+│         ▲                                                               │
+│         │ Port: 5570/TCP (operator-configurable)                        │
+│         │ Protocol: ZMTP 3.x PUB/SUB                                    │
+│         │ Frames: [topic, uint64 seq (BE), msgpack payload]             │
+│         │ Topic: kv@SHARED_STORAGE@<model_name>                         │
+│         │ Encryption: NONE (no CURVE, plaintext TCP)                    │
+│         │ Auth: NONE; no NetworkPolicy shipped                          │
+│         │ Direction: subscriber connects to evictor (evictor binds)     │
+│         │                                                               │
+│  [KV-cache indexer / router] (llm-d KV-cache manager; inferred)         │
+│  - Consumes BlockRemoved events, medium SHARED_STORAGE                  │
+│  - Delivery: best-effort, at-most-once; HWM 100000; 500 ms drain        │
+└─────────────────────────────────────────────────────────────────────────┘
+
+  [Kubernetes API] - NOT USED. No client, no RBAC, no ServiceAccount token.
+
+RBAC Summary:
+- ClusterRoles: none
+- Roles / RoleBindings: none
+- ServiceAccount token: not mounted (automountServiceAccountToken: false)
+
+Service Mesh Configuration:
+- PeerAuthentication: none
+- AuthorizationPolicy: none
+- NetworkPolicy: none shipped (any Pod that can reach the Pod IP or the
+  events Service can subscribe and read model names and block hashes)
+
+Secrets:
+- None consumed. Helm standalone.imagePullSecrets may reference existing
+  pull secrets (empty by default).
+
+Authentication & Authorization:
+- ZMQ PUB (STORAGE_EVENTS_ENDPOINT): no auth (no CURVE/PLAIN), no
+  enforcement point. Outbound-only data; evictor accepts no commands.
+- Filesystem (cache PVC): POSIX permissions enforced by kernel / volume.
+
+Crypto / FIPS:
+- No TLS, no crypto/* imports, no certificates.
+- Konflux build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime,
+  ubi9/ubi-minimal:9.9 runtime (digest-pinned). Effectively a no-op at
+  runtime because the binary does no cryptography.
+- Build hermeticity: gomod prefetch, hermetic: true; no RPM installs.
+
+Security Notes / Risks:
+- Unauthenticated, unencrypted ZMQ event stream if enabled.
+- Hot-block protection relies on atime; relatime / noatime / NFS / CephFS
+  atime semantics can cause hot blocks to be evicted (hit-rate impact,
+  no data loss).
+- No leader election: one evictor per shared cache is enforced only by
+  the Helm replicaCount guard and documentation.
+- Upstream manifests reference mutable ghcr.io/llm-d-incubation/
+  kv-cache-evictor:main with imagePullPolicy: Always; RHOAI image must be
+  substituted by the deploying platform component.
+- Shared PVC across models: single global threshold, no per-model quotas.

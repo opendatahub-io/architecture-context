@@ -1,0 +1,147 @@
+eval-hub (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/eval-hub.md (commit d6ad5e9, eval-hub 1.1.0)
+Image: quay.io/rhoai/odh-eval-hub-rhel10 (eval-hub, eval-runtime-sidecar, eval-runtime-init, evalhub-mcp)
+Note: the repo ships no Service/Route/RBAC manifests. The TrustyAI Service Operator creates
+      them from the EvalHub CR. Ports marked "(typical)" are operator-defined.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / CALLERS (Untrusted until authenticated)                          │
+│                                                                              │
+│  [Client / ODH Dashboard / evalhub-mcp]                                      │
+│         │                                                                    │
+│         │ Port: 443/TCP (typical, if exposed via Route / Gateway)            │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (Route / Gateway, operator-managed)                │
+│         │ Auth: Bearer token                                                 │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (operator-managed Route or Gateway; none in this repo)              │
+│         │                                                                    │
+│         │ Port: 8443/TCP (typical)                                           │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (OpenShift service-ca cert)                        │
+│         │ Auth: Bearer token                                                 │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EVALHUB NAMESPACE (EvalHub CR namespace)  - Trusted control plane           │
+│                                                                              │
+│  [kube-rbac-proxy]  Service: evalhub (ClusterIP) 8443/TCP → 8080             │
+│  - AuthN/AuthZ: Bearer token, enforced by the proxy (not by eval-hub)        │
+│  - Sets identity headers: X-User, X-Tenant (namespace)                       │
+│         │                                                                    │
+│         │ Port: 8080/TCP                                                     │
+│         │ Protocol: HTTP (loopback) or HTTPS                                 │
+│         │ Encryption: None on loopback / TLS 1.2+ if TLS_CERT_FILE set       │
+│         │ Auth: X-User + X-Tenant headers (presence check only)              │
+│         ▼                                                                    │
+│  [eval-hub API]  /app/eval-hub                                               │
+│  - Bind: 127.0.0.1:8080 by default (API_HOST). This loopback bind is the     │
+│    main control against header forgery. API_HOST=0.0.0.0 without TLS + a     │
+│    NetworkPolicy lets in-cluster callers spoof X-Tenant.                     │
+│  - No token validation, TokenReview or SubjectAccessReview in eval-hub.      │
+│  - --local mode disables all identity checks.                                │
+│  - TLS: min 1.2, optional 1.3, TLS_CIPHERS / TLS_CURVES (incl. ML-KEM        │
+│    hybrids X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024);           │
+│    no plaintext fallback when any TLS policy env is set.                     │
+│  - Unauthenticated routes: /api/v1/health, /openapi.yaml, /docs              │
+│                                                                              │
+│  [Metrics listener]  0.0.0.0:8081/TCP  HTTP, NO TLS, NO AUTH                 │
+│  - Service: evalhub metrics (ClusterIP) 8081/TCP; scraped by Prometheus      │
+│                                                                              │
+│  [evalhub-mcp] (optional)  3001/TCP (default host localhost)                 │
+│  - HTTP/HTTPS (TLS 1.2+ via --tls-cert), --auth-type none | rbac-proxy       │
+│  - DNS-rebinding protection disabled (expects to run behind a proxy)         │
+│  - Calls eval-hub REST API through kube-rbac-proxy                           │
+│         │                                                                    │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+            │
+│         │ Auth: ServiceAccount token (InClusterConfig)                       │
+│         │ Action: create ConfigMap, NetworkPolicy, Secret, Job in the        │
+│         │         namespace named by X-Tenant                                │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (namespace = X-Tenant)                                     │
+│                                                                              │
+│  ┌─ Evaluation Job Pod ───────────────────────────────────────────────────┐  │
+│  │  NetworkPolicy (per job): selects only this pod, DENY ALL INGRESS      │  │
+│  │  Egress: UNMANAGED (annotation eval-hub.github.io/network-policy-      │  │
+│  │          egress: unmanaged-by-this-policy)                             │  │
+│  │                                                                        │  │
+│  │  [eval-runtime-init] (init container)                                  │  │
+│  │     │ 443/TCP HTTPS TLS - Git creds / HF token / AWS creds             │  │
+│  │     └──────────────▶ Git hosts / Hugging Face Hub / S3                 │  │
+│  │                                                                        │  │
+│  │  [Provider Adapter] (untrusted third-party image, holds no creds)      │  │
+│  │     │ Port: 8080/TCP  Protocol: HTTP  Encryption: None (localhost)     │  │
+│  │     │ Auth: None                                                       │  │
+│  │     ▼                                                                  │  │
+│  │  [eval-runtime-sidecar]  catch-all reverse proxy, injects credentials  │  │
+│  │     ├─ /api/v1/evaluations/*  → eval-hub via kube-rbac-proxy           │  │
+│  │     │     8443/TCP HTTPS TLS 1.2+ (service-ca.crt trust)               │  │
+│  │     │     Auth: projected SA token (service-account.jwt)               │  │
+│  │     ├─ MLflow paths           → MLflow, HTTPS TLS 1.2-1.3, Bearer      │  │
+│  │     ├─ OCI paths              → OCI registry 443/TCP, registry token   │  │
+│  │     └─ / (catch-all)          → Model endpoint, TLS 1.2-1.3, API key   │  │
+│  │     InsecureSkipVerify refused in FIPS mode; forced false with         │  │
+│  │     service-ca.                                                        │  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+│  [eval-generation-worker Job]  /app/eval-generation-worker                   │
+│     │ HTTPS TLS - model credential → LLM endpoint                            │
+│     NOTE: binary not built by Dockerfile.konflux; the RHOAI image cannot     │
+│           run generation Jobs unless the operator sets another runner image  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER PLATFORM / EXTERNAL SERVICES (egress from eval-hub API)             │
+│                                                                              │
+│  [Kubernetes API]   6443/TCP  HTTPS  TLS 1.2+          SA token              │
+│  [PostgreSQL]       5432/TCP  PostgreSQL  sslmode/DSN  DB password           │
+│  [MLflow]           per URI   HTTP/HTTPS  TLS 1.2-1.3  Bearer SA token       │
+│                               (MLFLOW_TOKEN_PATH; custom CA only pool)       │
+│  [OCI registry]     443/TCP   HTTPS  TLS 1.2+          tenant registry creds │
+│  [OTLP collector]   4317/TCP  gRPC/HTTP  TLS unless exporter_insecure  none  │
+│  [Prometheus] ──▶ eval-hub 8081/TCP  HTTP  plaintext  no auth                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (operator-provisioned; no RBAC manifests in this repo):
+- eval-hub ServiceAccount needs:
+  - batch / jobs                                  : create, get, list, delete, patch
+  - "" / configmaps, secrets                      : create, get, list, delete, update
+  - "" / pods, pods/log                           : list, get
+  - "" , events.k8s.io / events                   : create
+  - networking.k8s.io / networkpolicies           : create, get, update
+  - infrastructure.opendatahub.io / hardwareprofiles : get, list (delete in helper)
+  - kueue.x-k8s.io / localqueues                  : list
+- The tenant header is used directly as the job namespace. SA RBAC is the only
+  limit on which namespaces eval-hub can create Jobs/Secrets in.
+
+Tenancy / Authorization Enforcement:
+- kube-rbac-proxy: authentication + authorization, sets X-User / X-Tenant
+- eval-hub canContinueRequest: header PRESENCE only (server.go:586-599)
+- SQL: tenant_id filter per query (storage/sql/sql.go:340-349); system
+  providers/collections readable by all tenants
+- Evaluation and post-processing jobs share one table (workload_type column)
+
+Service Mesh Configuration:
+- None. eval-hub does not use Istio / PeerAuthentication / AuthorizationPolicy.
+- Network control: per-job ingress-deny NetworkPolicy only. No NetworkPolicy
+  for the API itself in this repo.
+
+Secrets:
+- Internal model ref Secret (per job, Opaque) - copied model credential keys for sidecar
+  injection; created by eval-hub, owner-referenced, no rotation
+- User model credential Secret (Opaque) - model endpoint API key; user-provided
+- OCI registry credentials (dockerconfigjson / Opaque) - tenant namespace; user-provided
+- Projected SA token (service-account.jwt) - sidecar → eval-hub / guardrails; kubelet-rotated
+- TLS serving cert (kubernetes.io/tls) - API HTTPS; OpenShift service-ca; auto-rotated
+- DB password (file under secrets.dir) - operator / user; no rotation
+
+FIPS:
+- Dockerfile.konflux: GOEXPERIMENT=strictfipsruntime, CGO (go-toolset default),
+  UBI10 minimal with openssl-libs. Upstream Containerfile uses CGO_ENABLED=0
+  (not FIPS-compatible).
+
+Key Risks:
+1. Header-trust: API_HOST override exposes 8080 and lets callers forge X-Tenant.
+2. Unauthenticated metrics on 0.0.0.0:8081.
+3. Job pod egress is unrestricted.
+4. Cross-namespace reach is bounded only by the eval-hub SA RBAC.
+5. Generation worker binary missing from the Konflux image.

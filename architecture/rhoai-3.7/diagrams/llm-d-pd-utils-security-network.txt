@@ -1,0 +1,124 @@
+llm-d-pd-utils - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d-pd-utils.md (commit 52211eb)
+Note: Out-of-band tooling. RHOAI 3.7 does not deploy or ship an image for this repo.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  OPERATOR WORKSTATION (trust = operator's own kubeconfig identity)           │
+│                                                                              │
+│  [run-tests.sh / run-tests.py]      [benchmark_deployment.sh]                │
+│  - uv + kubectl (+ optional SSH --ssh-hosts, 22/TCP, user SSH keys)          │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS                                                    │
+│         │ Auth: kubeconfig (bearer token / client cert)                      │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [kube-apiserver]  - enforces K8s RBAC for the operator identity             │
+│         │            (pods get/list, pods/exec, pods/log,                    │
+│         │             pods/ephemeralcontainers, configmaps create)           │
+│         │ exec / logs / debug (--profile=netadmin, DEBUG_IMAGE)              │
+│         ▼                                                                    │
+│  [kubelet] ── probes: HTTP 8000/TCP, no auth ──┐                             │
+│         │                                       │                            │
+├─────────┼───────────────────────────────────────┼────────────────────────────┤
+│  POD NETWORK - target model namespace           ▼                            │
+│  (no NetworkPolicy defined; all test traffic plaintext)                      │
+│                                                                              │
+│  [Model-server Pod A: llm-d vLLM / KServe LLMInferenceService]               │
+│  - Entrypoint: python3 /preflight/llm-d-preflight-checks.py && vllm serve    │
+│  - ConfigMap llm-d-preflight-checks mounted 0755 at /preflight               │
+│  - Preflight pause server: 0.0.0.0:8000/TCP (VLLM_INFERENCE_PORT, +99 retry) │
+│      GET /health, /, *  -> 200 {"status":"ok"}   (pod looks Ready)           │
+│      GET /info          -> ALL env vars + topology  (may leak HF_TOKEN, S3)  │
+│      GET /exit          -> releases pause, vllm serve starts                 │
+│      Protocol: HTTP   Encryption: None   Auth: NONE                          │
+│  - Temp test servers (started via kubectl exec):                             │
+│      perftest 18515+/TCP, iperf3 5201/TCP+UDP, etcd 2379/TCP (HTTP),         │
+│      sshd/dropbear 22/TCP (root unlocked: passwd -u root)                    │
+│         │                                                                    │
+│         │ Port: 18515+/TCP + RDMA RC     Proto: TCP handshake + verbs        │
+│         │ Port: 5201/TCP,UDP             Proto: iperf3                       │
+│         │ Port: 2379/TCP                 Proto: HTTP (etcd, nixlbench)       │
+│         │   Encryption: None   Auth: None                                    │
+│         │ Port: 22/TCP                   Proto: SSH (mpirun, NCCL/RCCL)      │
+│         │   Encryption: SSH   Auth: RSA-2048 ephemeral key as root,          │
+│         │   StrictHostKeyChecking no, UserKnownHostsFile /dev/null           │
+│         │ NCCL ranks: dynamic ports, IB/RoCE or sockets, no encryption       │
+│         ▼                                                                    │
+│  [Model-server Pod B (peer)] - same temporary servers                        │
+│                                                                              │
+│  [Any in-cluster workload] ── HTTP 8000/TCP, NO AUTH ──> Pod A /info, /exit  │
+│  [InferencePool / EPP]     ── may route inference to paused-but-Ready pod    │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  POD NETWORK - demo NIXL benchmark                                           │
+│                                                                              │
+│  [nixl-client Pod]  SA: default, IPC_LOCK, nvidia.com/roce_gdr: 2,           │
+│         │           Multus multi-nic-network, A100 node affinity             │
+│         │ Port: 5555+N/TCP   Proto: ZMQ PAIR (NIXL metadata)                 │
+│         │ Data: UCX rc (RoCE) or tcp, dynamic ports                          │
+│         │ Encryption: None   Auth: None                                      │
+│         ▼                                                                    │
+│  [nixl-server Pod]  benchmark.py --role peer, 5555/TCP                       │
+│         ▲                                                                    │
+│         │ NodePort 30002/TCP -> 5555/TCP on EVERY node (demo, no auth)       │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  SECONDARY RDMA FABRIC (Multus net1-*, InfiniBand / RoCE)                    │
+│  - RDMA verbs RC / UCX rc / NCCL IB   Encryption: None   Auth: None          │
+│  - UCX_MAX_RNDV_RAILS = number of net1-* NICs                                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress from pods with --install-deps, and image build)   │
+│                                                                              │
+│  [github.com, content.mellanox.com, developer.nvidia.com, PyPI]              │
+│  - 443/TCP HTTPS, TLS (system trust store), no auth, NO checksum checks      │
+│  [archive.ubuntu.com]                                                        │
+│  - 80/TCP HTTP PLAINTEXT (perftest / rdma-core .deb downloads)               │
+│  [distro package repos]  - 443/80 TCP, apt / dnf                             │
+│  [ghcr.io/llm-d]  - 443/TCP HTTPS, GHCR_TOKEN (CI release push only)         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ClusterRole, Role, RoleBinding or ServiceAccount ships with this repo.
+- Effective privilege = operator's kubeconfig identity. Needed in target namespace:
+  - core: pods                     verbs: get, list
+  - core: pods/exec                verbs: create
+  - core: pods/log                 verbs: get
+  - core: pods/ephemeralcontainers verbs: update (kubectl debug mode)
+  - core: configmaps               verbs: create (preflight setup)
+- Demo RoCE Pods use serviceAccountName: default.
+- Makefile install-rbac target refers to nonexistent deploy/rbac.
+
+Service Mesh / Network Policy Configuration:
+- None defined. No NetworkPolicy, PeerAuthentication or AuthorizationPolicy.
+- Preflight port (8000) and test ports (18515+, 5201, 2379, 22, 5555) are
+  reachable by any workload that can route to the pod IP.
+
+Secrets:
+- nccl_test_key (in-pod file, not a K8s Secret) - RSA-2048 SSH key pair,
+  generated by run-tests-nccl-rccl.py at test time; not rotated; persists until
+  pod restart; public key appended to root authorized_keys.
+- GHCR_TOKEN (GitHub Actions secret) - CI token for pushing
+  ghcr.io/llm-d/llm-d-pd-utils:<tag>; maintained by repo maintainers; no rotation.
+- Exposure risk: preflight GET /info returns every env var of the vLLM container
+  (may include HF_TOKEN, S3 credentials, other injected secrets).
+
+Crypto / FIPS:
+- No TLS anywhere in the tooling (preflight HTTP, ZMQ, etcd http://, perftest,
+  iperf3 are plaintext). Only SSH (NCCL) and outbound HTTPS downloads encrypt.
+- NIXL image: Ubuntu base with Ubuntu OpenSSL; not UBI, not Konflux-built,
+  not FIPS-compliant. check-payload does not apply.
+- Build is non-hermetic: unpinned apt/pip, gdrcopy HEAD clone, tarballs with no
+  checksum verification; image runs as root; amd64 only.
+
+Key Risks for SAR:
+1. Unauthenticated /info leaks container env (secrets) while pod is paused.
+2. Unauthenticated GET /exit lets any in-cluster client start vLLM.
+3. Catch-all 200 makes paused pods Ready; EPP may route traffic to them.
+4. --install-deps and NCCL tests mutate production pods (packages, root SSH,
+   unlocked root) and cleanup does not revert these changes.
+5. Plain-HTTP package downloads from archive.ubuntu.com.
+6. Demo NodePort 30002 exposes the ZMQ endpoint on every node.

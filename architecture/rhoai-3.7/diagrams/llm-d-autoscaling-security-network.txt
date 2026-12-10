@@ -1,0 +1,132 @@
+llm-d-autoscaling - Security Network Diagram
+Source: architecture/rhoai-3.7/llm-d-autoscaling.md (main @ d81ca9a, 2026-12-10)
+
+SCOPE NOTE: On main, the repo ships no in-cluster service. The recommended path is
+KEDA (Custom Metrics Autoscaler) reading Prometheus directly, configured by the
+blueprints in benchmark/config/scenarios/. The legacy WVA controller (legacy/,
+v0.9.0) is deprecated and frozen. It is shown for SAR completeness only. No
+ODH/RHOAI overlay, Konflux build or NetworkPolicy exists on this branch.
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  OPERATOR WORKSTATION (outside cluster, user identity)                   │
+│                                                                          │
+│  [Browser]                                                               │
+│         │ Port: 8787/TCP on 127.0.0.1 only                               │
+│         │ Protocol: HTTP                                                 │
+│         │ Encryption: None (loopback)                                    │
+│         │ Auth: Loopback Host/Origin check + X-Scaling-Advisor: 1 header │
+│         ▼                                                                │
+│  [scaling-advisor CLI + dashboard] (Python stdlib, read-only)            │
+│         │                                                                │
+│         ├─► Kubernetes API (via kubectl)                                 │
+│         │     Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS           │
+│         │     Auth: user kubeconfig / exec plugins                       │
+│         │     Default Prometheus path: API server service proxy          │
+│         │                                                                │
+│         └─► Prometheus / Thanos Route (URL mode, optional)               │
+│               Port: 443/TCP  Protocol: HTTPS                             │
+│               Encryption: TLS (--insecure => ssl.CERT_NONE)              │
+│               Auth: optional forwarded kubeconfig bearer token           │
+├──────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER - MAIN PATH (KEDA blueprints, recommended)                      │
+│                                                                          │
+│  [Prometheus] ──scrape──► [vLLM prefill/decode pods] /metrics (vllm:*)   │
+│               ──scrape──► [llm-d EPP pods] /metrics                      │
+│         Port: model-server metrics port  Protocol: HTTP                  │
+│         Encryption: None (typical)  Auth: None/Bearer (env-specific)     │
+│                                                                          │
+│  [KEDA operator]                                                         │
+│         │ Port: 9090/TCP (prometheus-operated.monitoring.svc)            │
+│         │ Protocol: HTTP (blueprint default)                             │
+│         │ Encryption: None / unsafeSsl: true                             │
+│         │ Auth: None in blueprint (TriggerAuthentication expected)       │
+│         ▼                                                                │
+│  [Prometheus]                                                            │
+│                                                                          │
+│  [KEDA-managed HPA]                                                      │
+│         │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │ Auth: KEDA/HPA ServiceAccount                                  │
+│         ▼                                                                │
+│  [Kubernetes API] → Deployment scale (prefill/decode)                    │
+│  Scale-up: 1 pod / 180s; scale-down stabilization 300s                   │
+├──────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER - LEGACY WVA (deprecated, namespace wva-system)                 │
+│                                                                          │
+│  [WVA controller-manager]                                                │
+│  - ServiceAccount: controller-manager                                    │
+│  - Image: ghcr.io/llm-d/llm-d-workload-variant-autoscaler:v0.9.0         │
+│  - Probes: 8081/TCP HTTP /healthz /readyz (no auth)                      │
+│  - Metrics: 8443/TCP HTTPS /metrics (Bearer -> TokenReview + SAR)        │
+│    Service: controller-manager-metrics-service (ClusterIP, internal)     │
+│    Cert: self-signed (k8s) / service-ca (OpenShift)                      │
+│         ▲                                                                │
+│         │ Prometheus scrape: 8443/TCP HTTPS                              │
+│         │ insecureSkipVerify: true (base); CA verified (OpenShift)       │
+│         │ Auth: Bearer (controller-manager-token / metrics-reader)       │
+│         │                                                                │
+│  Egress from WVA:                                                        │
+│   ├─► Kubernetes API  6443/TCP HTTPS TLS 1.2+  SA token                  │
+│   │     watches; scale subresource updates; HPA/ScaledObject patches     │
+│   ├─► Prometheus (kube-prometheus-stack)  9090/TCP HTTPS TLS 1.2+        │
+│   │     verification SKIPPED in base config; Bearer SA token             │
+│   ├─► Thanos Querier (openshift-monitoring)  9091/TCP HTTPS TLS 1.2+     │
+│   │     service-ca verified; Bearer SA token (cluster-monitoring-view)   │
+│   └─► EPP pods (pod IP, any namespace)  EPP metrics port                 │
+│         Protocol: HTTP  Encryption: NONE                                 │
+│         Auth: Bearer epp-metrics-reader token  (!! token in cleartext)   │
+├──────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL / PLATFORM SERVICES                                            │
+│                                                                          │
+│  [Prometheus / Thanos Querier] - metrics backend for KEDA, WVA, advisor  │
+│  [KEDA / Custom Metrics Autoscaler] - scaling execution                  │
+│  [Kubernetes API server] - 6443/TCP                                      │
+└──────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (legacy WVA):
+- ClusterRole: manager-role  (bound to SA controller-manager, cluster-wide)
+  - "": configmaps, namespaces, nodes, nodes/status, pods, resourcequotas,
+        services -> get, list, watch
+  - "": configmaps/status -> get;  events -> create, patch
+  - apps: deployments -> get, list, patch, update, watch
+  - apps: deployments/scale -> get, update
+  - apps: replicasets, statefulsets -> get, list, watch
+  - autoscaling: horizontalpodautoscalers -> get, list, patch, update, watch
+  - inference.networking.k8s.io / inference.networking.x-k8s.io:
+        inferencepools -> get, list, watch
+  - keda.sh: scaledobjects -> get, list, patch, update, watch
+  - leaderworkerset.x-k8s.io: leaderworkersets -> get, list, patch, update, watch
+  - leaderworkerset.x-k8s.io: leaderworkersets/scale -> get, update
+  - monitoring.coreos.com: servicemonitors -> get, list, watch
+- ClusterRole: metrics-auth-role -> tokenreviews, subjectaccessreviews: create
+- ClusterRole: metrics-reader -> nonResourceURL /metrics: get
+    bound to kube-prometheus-stack-prometheus (k8s) / controller-manager (OpenShift)
+- ClusterRole: epp-metrics-reader-role -> nonResourceURL /metrics: get
+    bound to SA epp-metrics-reader
+- Role: leader-election-role (wva-system) -> leases: full CRUD; events: create, patch
+- ClusterRole: cluster-monitoring-view (OpenShift, platform-provided)
+    bound to controller-manager and prometheus-user-workload
+- NOTE: namespace-scoped overlays add only --watch-namespace; RBAC stays
+  cluster-wide (patch/update on Deployments, HPAs, ScaledObjects, LWS everywhere).
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy or NetworkPolicy shipped.
+
+Secrets:
+- epp-metrics-token (kubernetes.io/service-account-token) - long-lived token for
+  epp-metrics-reader, mounted /var/run/secrets/epp-metrics; NOT auto-rotated
+- controller-manager-token (kubernetes.io/service-account-token, OpenShift) -
+  ServiceMonitor bearerTokenSecret; NOT auto-rotated
+- metrics-server-cert (kubernetes.io/tls, OpenShift) - metrics serving cert,
+  OpenShift service-ca, auto-rotated
+- Projected SA token - Prometheus bearer (PROMETHEUS_TOKEN_PATH), kubelet, rotated
+
+Security Observations:
+1. EPP bearer token sent over plain HTTP to pod IPs (legacy WVA).
+2. Base config sets PROMETHEUS_TLS_INSECURE_SKIP_VERIFY=true; ServiceMonitor
+   scrapes the controller with insecureSkipVerify: true.
+3. KEDA blueprint uses HTTP Prometheus with unsafeSsl: true and no auth. RHOAI
+   deployments should use an authenticated, TLS-verified Thanos Querier
+   TriggerAuthentication.
+4. Any user able to annotate an HPA/ScaledObject with llm-d.ai/managed enrolls it.
+5. FIPS: legacy image is CGO_ENABLED=0 static on distroless/static; it would fail
+   check-payload.

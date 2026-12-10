@@ -1,0 +1,48 @@
+sequenceDiagram
+    autonumber
+    participant Client as External Client
+    participant GW as Platform Route / Gateway<br/>443/TCP HTTPS (TLS terminated)
+    participant SI as KServe storage-initializer<br/>(init container)
+    participant Store as S3 / PVC / OCI / URI<br/>443/TCP HTTPS
+    participant Vol as /mnt/models<br/>emptyDir / PVC
+    participant OVMS as OVMS Pod<br/>REST 8888/TCP HTTP<br/>gRPC 8001/TCP plaintext
+    participant OV as OpenVINO / GenAI<br/>(in-process)
+    participant Ext as Cloud storage / HF Hub /<br/>media URLs 443/TCP HTTPS
+    participant ICC as In-cluster Client
+
+    Note over SI,OVMS: Flow 4 - Model loading
+    SI->>Store: Download model artifacts<br/>HTTPS 443, TLS<br/>Data connection secret
+    Store-->>SI: Model files
+    SI->>Vol: Write model repository
+    OVMS->>Vol: Load models (filesystem)
+    opt 2a - Direct remote repository (alt)
+        OVMS->>Ext: s3:// gs:// az:// or --pull from HF<br/>HTTPS 443 TLS (plain HTTP when S3_ENDPOINT override)<br/>AWS keys / GCS creds / Azure conn string / HF_TOKEN
+        Ext-->>OVMS: Model files
+    end
+    OVMS->>OV: Compile models
+
+    Note over Client,OV: Flow 1 - KServe v2 inference (REST)
+    Client->>GW: POST /v2/models/{name}/infer<br/>HTTPS 443, TLS<br/>Auth: platform-dependent (optional token)
+    GW->>OVMS: Forward to isvc-predictor Service 80 to 8888<br/>HTTP, no TLS (unless mesh)<br/>Auth: none at OVMS
+    OVMS->>OV: Infer (in-process)
+    OV-->>OVMS: Output tensors
+    OVMS-->>GW: JSON / binary response
+    GW-->>Client: HTTPS response
+
+    Note over Client,Ext: Flow 2 - OpenAI-compatible generation
+    Client->>GW: POST /v3/chat/completions<br/>HTTPS 443, TLS
+    GW->>OVMS: HTTP 8888 (SSE when streaming)<br/>Authorization: Bearer API_KEY (optional)
+    OVMS->>OVMS: isAuthorized() - only if API key configured
+    OVMS->>OV: MediaPipe LLM graph to OpenVINO GenAI
+    opt Image/audio URL inputs
+        OVMS->>Ext: Fetch media<br/>HTTPS 443 TLS, no auth<br/>--allowed_media_domains allowlist
+        Ext-->>OVMS: Media bytes
+    end
+    OV-->>OVMS: Generated tokens
+    OVMS-->>GW: SSE stream / JSON
+    GW-->>Client: HTTPS response
+
+    Note over ICC,OVMS: Flow 3 - KServe v2 inference (gRPC)
+    ICC->>OVMS: GRPCInferenceService/ModelInfer<br/>gRPC HTTP/2 8001, no TLS<br/>Auth: none (InsecureServerCredentials)
+    OVMS->>OV: Infer (in-process)
+    OVMS-->>ICC: ModelInferResponse

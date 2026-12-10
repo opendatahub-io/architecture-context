@@ -1,0 +1,45 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant GW as Platform Gateway<br/>batch-route 443/TCP HTTPS
+    participant API as batch-gateway-apiserver<br/>8000/TCP HTTP or TLS 1.2+
+    participant Store as File Store<br/>S3/GCS 443/TCP HTTPS or PVC
+    participant PG as PostgreSQL<br/>TCP sslmode
+    participant Proc as batch-gateway-processor<br/>StatefulSet
+    participant Q as Redis/Valkey or SQL queue<br/>TCP optional TLS
+    participant Async as llm-d-async dispatcher
+    participant LLM as batch-llm-route to llm-d router/EPP<br/>HTTP/HTTPS optional mTLS
+    participant GC as batch-gateway-gc
+    participant K8s as Kubernetes API<br/>6443/TCP TLS 1.2+
+
+    Note over Client,PG: Flow 1: Batch submission
+    Client->>GW: POST /v1/files (JSONL ≤200 MiB) then POST /v1/batches<br/>Bearer token / API key
+    GW->>GW: Kuadrant AuthPolicy (TokenReview/SAR or API key)<br/>+ RateLimitPolicy
+    GW->>API: Forward<br/>X-Gateway-Token + X-MaaS-Username injected
+    API->>API: ProxyToken (constant-time) + RequireTenant
+    API->>Store: Put input file under t-sha256(tenant)/<br/>S3 keys / GCP ADC
+    API->>PG: Insert file + job metadata, priority queue entry<br/>URL credentials
+    API-->>GW: Batch object (validating)
+    GW-->>Client: 200 JSON
+
+    Note over Proc,LLM: Flow 2: Batch execution (sync mode)
+    Proc->>PG: Dequeue job, acquire lease (5m)
+    Proc->>Store: Fetch input file, build per-model plans
+    loop Per request, AIMD-bounded concurrency (global 100, per-endpoint 10)
+        Proc->>LLM: POST /v1/chat/completions etc.<br/>Forwarded user Authorization and/or inference-api-key
+        LLM-->>Proc: Result, or 403 (no model access) / 429 / 5xx (AIMD backoff)
+    end
+    Proc->>Store: Checkpoint, write output/error files
+    Proc->>PG: Update progress, finalize status
+
+    Note over Proc,Async: Flow 3: Batch execution (async mode)
+    Proc->>Q: Enqueue requests (sorted set or SQL)
+    Async->>Q: Consume requests
+    Async->>LLM: Dispatch with metrics-driven flow control
+    Async->>Q: Publish results
+    Proc->>Q: Read result queue (leased until checkpoint)
+
+    Note over GC,K8s: Flow 4: GC and orphan recovery
+    GC->>K8s: Watch processor StatefulSet, list pods<br/>ServiceAccount token
+    GC->>PG: Delete expired records, recover orphaned jobs
+    GC->>Store: Delete expired files

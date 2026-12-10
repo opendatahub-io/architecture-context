@@ -1,0 +1,85 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["Inference Client"]
+        Admin["Grafana user<br/>(quickstart)"]
+    end
+
+    subgraph IngressZone["INGRESS / NODE EXPOSURE"]
+        Ingress["Fallback Ingress<br/>80/TCP HTTP (443 if ingress.tls.enabled)<br/>only when gateway.serviceType=NodePort"]
+        GrafanaRoute["grafana-route<br/>OpenShift Route 443/TCP<br/>edge TLS"]
+        NodePortEPP["EPP NodePort<br/>9002 / 9003 / 9090 on every node"]
+    end
+
+    subgraph Cluster["CLUSTER NETWORK (no NetworkPolicies, no mTLS enforcement)"]
+        direction TB
+
+        subgraph NS_Release["Namespace: release ns (default llm-d)"]
+            Gateway["Inference Gateway (Envoy)<br/>80/TCP HTTP, no TLS<br/>Istio inference ext-proc<br/>no AuthPolicy"]
+            Controller["ModelService controller<br/>SA: release-modelservice<br/>probes :8081, Service :8443"]
+            Redis["Redis release-redis-master<br/>8100/TCP → 6379 RESP<br/>no TLS, auth disabled"]
+        end
+
+        subgraph NS_Model["Namespace: ModelService ns"]
+            EPP["EPP<br/>SA: msvc-epp-sa<br/>gRPC :9002 TLS self-signed<br/>:9003 health, :9090 metrics"]
+            Decode["Decode pod<br/>routing-proxy :8000 → vLLM :8001<br/>NIXL :5557<br/>no auth"]
+            Prefill["Prefill pod<br/>vLLM :8000, NIXL :5557<br/>no auth"]
+        end
+
+        subgraph NS_Obs["Namespace: llm-d-observability (quickstart)"]
+            Grafana["Grafana<br/>SA: grafana-sa<br/>admin_password: admin"]
+        end
+
+        Prom["Prometheus<br/>(user-workload monitoring)"]
+    end
+
+    subgraph ControlPlane["CONTROL PLANE"]
+        API["kube-apiserver<br/>443/TCP HTTPS"]
+        Thanos["Thanos Querier<br/>openshift-monitoring :9091"]
+    end
+
+    subgraph ExternalServices["EXTERNAL SERVICES"]
+        HF["huggingface.co<br/>443/TCP HTTPS<br/>Bearer HF_TOKEN"]
+        Registries["ghcr.io / quay.io / docker.io<br/>443/TCP HTTPS<br/>mutable tags, pull Always"]
+    end
+
+    %% Inference path
+    Client -->|HTTP/80<br/>no TLS<br/>no auth| Ingress
+    Ingress -->|HTTP/80| Gateway
+    Client -.->|NodePort direct| NodePortEPP
+    NodePortEPP -.-> EPP
+    Gateway -->|gRPC/9002 ext-proc<br/>TLS insecureSkipVerify<br/>no auth| EPP
+    EPP -->|RESP/8100<br/>plaintext, no auth| Redis
+    Gateway -->|HTTP/8000<br/>plaintext, no auth| Decode
+    Decode -->|HTTP/8000<br/>P/D prefill hop| Prefill
+    Prefill <-->|NIXL/UCX 5557<br/>plaintext| Decode
+    Decode -->|RESP/8100<br/>LMCache lookup| Redis
+
+    %% Control plane
+    Controller -->|HTTPS/443<br/>SA token<br/>cluster-wide CRUD incl. RoleBindings| API
+    EPP -->|HTTPS/443<br/>SA token| API
+
+    %% Metrics
+    Prom -->|HTTP/8000 /metrics<br/>no auth| Decode
+    Prom -->|HTTP/9090 /metrics<br/>Bearer SA token| EPP
+    Admin -->|HTTPS/443| GrafanaRoute
+    GrafanaRoute --> Grafana
+    Grafana -->|HTTPS/9091<br/>tlsSkipVerify<br/>Bearer grafana-sa-token| Thanos
+
+    %% Egress
+    Decode -->|HTTPS/443<br/>TLS, HF_TOKEN| HF
+    Prefill -->|HTTPS/443<br/>TLS, HF_TOKEN| HF
+    EPP -->|HTTPS/443<br/>tokenizer| HF
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef controlplane fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class Client,Admin external
+    class Ingress,GrafanaRoute ingress
+    class NodePortEPP,Redis risk
+    class Gateway,Controller,EPP,Decode,Prefill,Grafana,Prom internal
+    class API,Thanos controlplane
+    class HF,Registries externalservice

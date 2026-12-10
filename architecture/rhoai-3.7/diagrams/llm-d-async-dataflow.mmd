@@ -1,0 +1,47 @@
+sequenceDiagram
+    participant Producer as Producer<br/>(batch gateway / producer lib)
+    participant Redis as Redis / Valkey<br/>6379/TCP RESP
+    participant PG as PostgreSQL<br/>5432/TCP
+    participant AP as llm-d-async worker
+    participant Prom as Prometheus / Thanos<br/>9090 or 9091/TCP
+    participant S3 as S3-compatible storage<br/>configured port
+    participant GW as Inference Gateway / EPP<br/>configured port (e.g. 80/TCP)
+    participant VLLM as vLLM pod<br/>8000/TCP
+    participant Collector as OTLP Collector<br/>4317/TCP
+
+    Note over Producer,VLLM: Flow 1 - Request dispatch (redis-sortedset transport)
+    Producer->>Redis: Enqueue request (sorted set, deadline)<br/>TLS if rediss:// · Redis ACL/password
+    AP->>Redis: Lease-claimed dequeue + payload fetch<br/>REDIS_URL credentials
+    AP->>Prom: Gate query (saturation / budget)<br/>Optional TLS (custom CA) · optional bearer token
+    Prom-->>AP: Metric value (NaN → fallback, gate closed)
+    AP->>GW: POST igw_base_url + request_path_url<br/>HTTP by default · TLS 1.2+/mTLS if --tls-*<br/>x-gateway-inference-objective, x-llm-d-inference-fairness-id
+    GW->>VLLM: Route to InferencePool endpoint<br/>HTTP (per gateway config)
+    VLLM-->>GW: Inference response
+    GW-->>AP: Response (or shed: x-llm-d-request-dropped-reason, Retry-After)
+    alt Success or deadline passed
+        AP->>Redis: Publish result to result list<br/>(DEADLINE_EXCEEDED error if expired)
+    else Shed / 5xx before deadline
+        AP->>Redis: Re-enqueue to retry sorted set (exponential backoff)
+    end
+    Producer->>Redis: Read result (durable delivery, ack)
+
+    Note over Producer,VLLM: Flow 2 - Request dispatch (sql transport, experimental)
+    AP->>PG: Startup: advisory-locked schema migration<br/>SQL_URL credentials · sslmode TLS
+    Producer->>PG: INSERT async_requests (producer-sql)
+    AP->>PG: Lease hash partitions, dequeue by deadline, sql-quota
+    AP->>GW: POST inference request<br/>Optional TLS/mTLS
+    GW-->>AP: Response
+    AP->>PG: INSERT async_results
+
+    Note over AP,GW: Flow 3 - Media request with body transform (s3_multipart)
+    AP->>Redis: Dequeue request (any transport)
+    AP->>S3: GET media object (allowlisted bucket)<br/>AWS SigV4 (env / IRSA)
+    S3-->>AP: Media bytes
+    AP->>GW: POST /v1/audio/transcriptions or /v1/images/edits<br/>multipart/form-data · optional TLS/mTLS
+    GW-->>AP: Response
+    AP->>Redis: Publish result
+
+    Note over Prom,Collector: Flow 4 - Observability
+    Prom->>AP: Scrape /metrics 9090/TCP HTTP<br/>No auth (chart default) / TokenReview+SAR
+    Note right of AP: kubelet probes /healthz, /readyz<br/>8081/TCP HTTP, no auth
+    AP->>Collector: OTLP traces gRPC<br/>plaintext (chart default insecure: true)

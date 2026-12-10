@@ -1,0 +1,55 @@
+sequenceDiagram
+    participant Client as Client
+    participant GW as maas-default-gateway<br/>(Envoy) 443/TCP HTTPS
+    participant IPP as payload-processing<br/>9004/TCP gRPC ext_proc
+    participant Authz as Authorino<br/>(ext_authz, in-mesh)
+    participant KAPI as kube-apiserver<br/>6443/TCP HTTPS
+    participant Lim as Limitador<br/>(in-mesh gRPC)
+    participant API as maas-api<br/>8443/TCP HTTPS
+    participant DB as PostgreSQL<br/>5432/TCP
+    participant Model as LLMInferenceService /<br/>External provider
+    participant Ctrl as maas-controller
+    participant Cron as maas-api-key-cleanup<br/>CronJob
+
+    Note over Client,DB: Flow 1 - API key minting
+    Client->>GW: POST /maas-api/v1/api-keys<br/>TLS (cluster profile), Bearer OpenShift token / OIDC JWT
+    GW->>Authz: ext_authz check (gRPC)
+    Authz->>KAPI: TokenReview (audiences kubernetes.default.svc, maas-default-gateway-sa)
+    KAPI-->>Authz: authenticated user + groups
+    Authz-->>GW: allow + inject X-MaaS-Username / X-MaaS-Group<br/>(client x-maas-* rejected)
+    GW->>API: POST /v1/api-keys<br/>TLS SIMPLE (backend cert NOT verified)
+    API->>DB: INSERT SHA-256(key_id‖secret) hash<br/>creds from maas-db-config, TLS per sslmode
+    API-->>GW: sk-oai-* (plaintext, returned once)
+    GW-->>Client: 201 API key
+
+    Note over Client,Model: Flow 2 - Model inference with API key
+    Client->>GW: POST model route<br/>TLS, Bearer sk-oai-*
+    GW->>IPP: ext_proc pre-auth (extract X-Gateway-Model-Name)<br/>TLS SIMPLE skip-verify, fail-open
+    IPP-->>GW: headers mutated
+    GW->>Authz: ext_authz check
+    Authz->>API: POST /internal/v1/api-keys/validate<br/>8443/TCP TLS, no app auth (NetworkPolicy)
+    API->>DB: lookup key hash (tenant-filtered)
+    DB-->>API: key metadata
+    API-->>Authz: valid + subscription
+    Authz-->>GW: allow + X-MaaS-Subscription
+    GW->>Lim: token rate limit check per subscription
+    Lim-->>GW: within quota
+    GW->>Model: inference request 8000/443<br/>client credential stripped, provider credential injected (ExternalModel)
+    Model-->>GW: completion
+    GW-->>Client: response (tokens counted toward quota)
+
+    Note over Client,API: Flow 3 - Model listing
+    Client->>GW: GET /v1/models (API key or token)
+    GW->>API: GET /v1/models + trusted headers
+    API->>GW: access probe per model, 443/TCP TLS<br/>caller credentials
+    GW-->>API: 2xx / 403 per model
+    API-->>Client: OpenAI-compatible model list
+
+    Note over Ctrl,KAPI: Flow 4 - Reconciliation
+    KAPI->>Ctrl: validating webhook 443→9443 TLS (service-ca)
+    Ctrl->>KAPI: watch MaaS CRs, create HTTPRoute, AuthPolicy,<br/>TRLP, InferenceObjective, EnvoyFilter, Deployments<br/>6443/TCP TLS 1.2+, SA maas-controller
+
+    Note over Cron,DB: Flow 5 - Ephemeral key cleanup (every 15 min)
+    Cron->>API: POST /internal/v1/api-keys/cleanup<br/>8443 TLS (8080 base), Bearer SA token
+    API->>KAPI: TokenReview (must be SA maas-api-cleanup)
+    API->>DB: purge expired ephemeral keys

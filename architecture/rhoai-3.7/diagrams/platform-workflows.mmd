@@ -1,0 +1,73 @@
+sequenceDiagram
+    participant User as Data Scientist / Client
+    participant DSG as data-science-gateway
+    participant KAP as kube-auth-proxy
+    participant Dash as odh-dashboard
+    participant K8s as Kubernetes API
+    participant WBOp as workbenches-operator
+    participant KF as kubeflow notebook ctrl
+    participant OMC as odh-model-controller
+    participant KServe as kserve
+    participant InfGW as openshift-ai-inference
+    participant Authz as Authorino / Limitador
+    participant EPP as llm-d-router EPP
+    participant VLLM as vLLM model server
+    participant MaaSGW as maas-default-gateway
+    participant MaaS as models-as-a-service
+    participant Praxis as Praxis ext_proc
+
+    Note over User,KF: Workflow 1 - Authenticated dashboard access and workbench launch
+    User->>DSG: GET rh-ai.DOMAIN<br/>(HTTPS 443)
+    DSG->>KAP: ext_authz /oauth2/auth<br/>(HTTPS 8443, fail-closed)
+    alt no session
+        KAP-->>DSG: 401
+        DSG-->>User: Redirect to OpenShift OAuth / OIDC<br/>via /oauth2 callback HTTPRoute
+        User->>DSG: Return with session cookie
+        DSG->>KAP: ext_authz /oauth2/auth
+    end
+    KAP->>K8s: TokenReview (10s cache)
+    KAP-->>DSG: 202 + x-auth-request-* headers
+    Note over DSG: Lua sets Authorization Bearer user token<br/>and strips _oauth2_proxy cookies
+    DSG->>Dash: Forward request<br/>(HTTPS, service-CA backend TLS)
+    Dash->>K8s: list projects, create Notebook<br/>(user token)
+    K8s->>WBOp: Mutating webhook<br/>(hardware profile, connections, Fail policy)
+    WBOp-->>K8s: Patched Notebook
+    K8s->>KF: Notebook watch event
+    KF->>K8s: Create StatefulSet + HTTPRoute<br/>on data-science-gateway (ReferenceGrant)
+    User->>DSG: Open notebook (same SSO session)
+
+    Note over User,VLLM: Workflow 2 - Deploy and query an LLM (LLMInferenceService on llm-d)
+    User->>K8s: Create LLMInferenceService<br/>(via dashboard, user token)
+    K8s->>OMC: Mutating + validating webhooks<br/>(connections, defaults, Fail)
+    K8s->>KServe: Validating webhooks (Fail)
+    OMC->>K8s: GatewayReconciler: EnvoyFilter<br/>+ AuthPolicy on openshift-ai-inference
+    KServe->>K8s: Render vLLM workloads, InferencePool,<br/>EPP, routing sidecar, HTTPRoute, DestinationRule
+    User->>InfGW: POST /v1/chat/completions<br/>(HTTPS 443, bearer token)
+    InfGW->>Authz: TokenReview + SAR on llminferenceservices<br/>(TLS gRPC 50051)
+    Authz-->>InfGW: Allow
+    InfGW->>EPP: ext_proc (gRPC 9002, FULL_DUPLEX_STREAMED)
+    Note over EPP: KV-cache / prefix-aware pick,<br/>P/D via routing sidecar
+    EPP-->>InfGW: Selected endpoint
+    InfGW->>VLLM: Forward request<br/>(DR insecureSkipVerify)
+    VLLM-->>User: Completion response
+
+    Note over User,Praxis: Workflow 3 - Governed model access through Models-as-a-Service
+    Note over MaaSGW: Pre-provisioned by admin or odh-gitops,<br/>ai-gateway-operator deploys maas-controller,<br/>ai-gateway-controller, Praxis, policies
+    MaaS->>K8s: Reconcile MaaSModelRef, MaaSSubscription,<br/>MaaSAuthPolicy, AITenant → AuthPolicies, TRLPs
+    User->>MaaSGW: POST /v1/chat/completions<br/>(HTTPS 443, sk-oai-* API key)
+    MaaSGW->>Praxis: ext_proc ipp-pre (fail-closed)
+    MaaSGW->>Authz: AuthPolicy maas-api-auth-policy
+    Authz->>MaaS: API key callback (maas-api 8443)
+    MaaS-->>Authz: Key valid, subscription
+    Authz-->>MaaSGW: Allow + inject X-MaaS-Username/Group/Subscription<br/>(client copies denied)
+    MaaSGW->>Authz: TokenRateLimitPolicy (Limitador)
+    MaaSGW->>Praxis: ext_proc ipp (post-auth, fail-closed)
+    Note over Praxis: API translation, provider key injection,<br/>guardrails via NeMo /v1/checks
+    alt LLMInferenceService backend
+        MaaSGW->>InfGW: Forward with x-maas-* headers
+        Note over InfGW: AuthPolicy honours x-maas-user/groups.<br/>Header append vs overwrite: Needs fix
+        InfGW->>VLLM: via EPP
+    else External provider
+        Praxis-->>MaaSGW: Route to ExternalProvider (HTTPS 443)
+    end
+    MaaSGW-->>User: Response (usage logs to OTel collector)

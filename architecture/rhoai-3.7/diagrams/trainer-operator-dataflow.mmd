@@ -1,0 +1,42 @@
+sequenceDiagram
+    autonumber
+    participant RHODS as rhods-operator
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS TLS 1.2+
+    participant Op as trainer-operator<br/>(manager)
+    participant FS as Local FS<br/>/opt/*-template to /opt/manifests-work
+    participant Operand as kubeflow-trainer-controller-manager<br/>8443/9443/10443 HTTPS
+    participant Prom as Prometheus<br/>openshift-monitoring
+
+    Note over Op,K8s: Flow 4 - TLS profile propagation (startup)
+    Op->>K8s: GET apiservers.config.openshift.io/cluster<br/>TLS profile + adherence policy (SA token)
+    K8s-->>Op: TLS profile (or Intermediate fallback)
+
+    Note over RHODS,Operand: Flow 1 - Trainer CR reconciliation (Managed)
+    RHODS->>K8s: Create Trainer/default-trainer<br/>HTTPS 6443, SA token
+    K8s-->>Op: Watch event: Trainer
+    Op->>K8s: Get JobSetOperator/cluster, OLM operatorconditions/clusterextensions,<br/>jobsets.jobset.x-k8s.io CRD
+    alt Dependency missing or unhealthy
+        Op->>K8s: Patch Trainer status Degraded
+    else Dependencies OK
+        Op->>K8s: Get/create app Namespace (default opendatahub)<br/>Read ConfigMap odh-trainer-config
+        Op->>FS: Copy templates, apply RELATED_IMAGE_* to params.env,<br/>kustomize render (rhoai overlay), inject operand tls:
+        FS-->>Op: Rendered manifests
+        Op->>K8s: SSA apply (field owner trainer-module-controller)<br/>CRDs, Deployment, webhooks, RBAC, NetworkPolicies,<br/>ServiceMonitor, 16 ClusterTrainingRuntimes, 3 ImageStreams
+        Op->>K8s: Patch operand ConfigMap kubeflow-trainer-config tls:<br/>+ Deployment annotation tls-config-hash
+        K8s-->>Operand: Rollout operand Deployment
+        Op->>K8s: Watch operand Deployment availability,<br/>patch Trainer status, GC stale resources
+    end
+
+    Note over Op,K8s: Flow 2 - Removal / deletion
+    Op->>K8s: Strip legacy finalizers, delete labelled<br/>Cluster/TrainingRuntimes (dynamic client)
+    Op->>K8s: GC resources labelled part-of=trainer,<br/>remove Trainer finalizer
+
+    Note over Prom,Operand: Flow 3 - Metrics scraping
+    Prom->>Op: GET /metrics 8443/TCP HTTPS<br/>TLS (service-ca), Bearer token
+    Op->>K8s: TokenReview + SubjectAccessReview
+    K8s-->>Op: Allowed (get /metrics)
+    Op-->>Prom: Prometheus metrics
+    Prom->>Operand: GET /metrics 8443/TCP HTTPS<br/>TLS (operand cert), Bearer token
+    Operand-->>Prom: Prometheus metrics
+
+    Note over Op: SecurityProfileWatcher: TLS profile/adherence change<br/>cancels context, operator restarts

@@ -1,0 +1,75 @@
+graph TB
+    subgraph ClusterAdmin["CLUSTER CONTROL PLANE (Trusted)"]
+        K8sAPI["kube-apiserver<br/>443/TCP HTTPS TLS 1.2+"]
+        APICfg["APIServer config<br/>config.openshift.io/cluster<br/>TLS profile"]
+    end
+
+    subgraph Monitoring["MONITORING NAMESPACES"]
+        Prom["Prometheus<br/>openshift-monitoring / user-workload-monitoring /<br/>redhat-ods-monitoring"]
+    end
+
+    subgraph OperatorNS["OPERATOR NAMESPACE (platform-managed)"]
+        Operator["modelexpress-operator-openshift<br/>SA: modelexpress-operator<br/>UID 65532, 1 replica<br/>NetworkPolicy: ingress from monitoring only on 8080/8443, egress all"]
+        OpMetricsSvc["Service: modelexpress-operator-metrics<br/>ClusterIP 8443/TCP HTTPS<br/>service-CA cert, Bearer + SAR"]
+        OpHealth["Health :8081/TCP HTTP<br/>no auth (kubelet probes)"]
+    end
+
+    subgraph TenantNS["TENANT NAMESPACE (per ModelExpressServer CR)"]
+        SrvSvc["Service: {cr-name}<br/>ClusterIP 8001/TCP gRPC<br/>h2c by default / TLS 1.2+ with spec.tls"]
+        Server["modelexpress-server pod<br/>SA: {cr-name}-server<br/>UID 65532<br/>AuthLayer: off by default / TokenReview in enforce"]
+        SrvMetrics["Metrics :9401/TCP HTTP<br/>plaintext, no auth"]
+        Cache["Model cache PVC / emptyDir<br/>/var/cache/modelexpress"]
+        NPol["NetworkPolicy<br/>compatibility (default): any source on 8001, 15008, 9401<br/>restrictive: allowFrom / monitoringFrom only"]
+    end
+
+    subgraph Clients["CLIENT WORKLOADS (same or other namespaces)"]
+        Workers["Inference workers<br/>vLLM / SGLang / Dynamo<br/>Python modelexpress client"]
+        Mesh["Istio ambient (optional)<br/>HBONE 15008/TCP mTLS"]
+    end
+
+    subgraph ExternalSvc["EXTERNAL SERVICES (Untrusted network)"]
+        Redis["Redis (user-provided)<br/>6379/TCP RESP<br/>rediss:// optional TLS"]
+        HF["huggingface.co<br/>443/TCP HTTPS"]
+        NGC["api.ngc.nvidia.com / xfiles.ngc.nvidia.com<br/>443/TCP HTTPS"]
+        S3["S3-compatible endpoint<br/>443/TCP HTTPS (HTTP if AWS_ALLOW_HTTP)"]
+    end
+
+    %% Operator flows
+    Operator -->|HTTPS/443<br/>TLS OpenSSL<br/>SA token<br/>watch, SSA, TokenReview, SAR| K8sAPI
+    K8sAPI -.->|watch TLS profile| APICfg
+    Prom -->|HTTPS/8443<br/>TLS service-CA<br/>Bearer token to TokenReview + SAR| OpMetricsSvc
+    OpMetricsSvc --> Operator
+    Operator --- OpHealth
+
+    %% Data plane
+    Workers -->|gRPC/8001<br/>none or TLS 1.2+<br/>optional projected SA token| SrvSvc
+    Mesh -.->|HBONE/15008 mTLS| Server
+    SrvSvc --> Server
+    Workers <-.->|NIXL RDMA weight transfer<br/>worker-to-worker, bypasses CNI<br/>auth not set by this repo| Workers
+    Server --- Cache
+    Server --- SrvMetrics
+    NPol -.->|governs ingress| Server
+    Prom -->|HTTP/9401<br/>plaintext<br/>no auth| SrvMetrics
+
+    %% Server egress
+    Server -->|HTTPS/443<br/>TLS<br/>server SA token<br/>TokenReview + K8s backend CRs| K8sAPI
+    Server -->|RESP/6379<br/>TLS per URL scheme<br/>URL credentials from Secret| Redis
+    Server -->|HTTPS/443<br/>TLS 1.2+ OpenSSL<br/>HF_TOKEN| HF
+    Server -->|HTTPS/443<br/>TLS 1.2+<br/>NGC_API_KEY| NGC
+    Server -->|HTTPS/443<br/>TLS<br/>AWS SigV4| S3
+
+    classDef control fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef monitoring fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+    classDef operator fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef tenant fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef client fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class K8sAPI,APICfg control
+    class Prom monitoring
+    class Operator,OpMetricsSvc,OpHealth operator
+    class SrvSvc,Server,Cache,NPol tenant
+    class SrvMetrics risk
+    class Workers,Mesh client
+    class Redis,HF,NGC,S3 externalservice

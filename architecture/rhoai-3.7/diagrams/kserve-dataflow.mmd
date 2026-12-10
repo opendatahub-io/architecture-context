@@ -1,0 +1,55 @@
+sequenceDiagram
+    %% KServe (RHOAI 3.7) - data flows from architecture/rhoai-3.7/kserve.md "Data Flows"
+    participant RHOAI as RHOAI Operator
+    participant User as User / Dashboard
+    participant Client as Inference Client
+    participant API as kube-apiserver<br/>6443/TCP HTTPS
+    participant Module as kserve-module
+    participant WH as kserve webhook<br/>svc 443 → 9443/TCP TLS
+    participant Ctrl as kserve-controller-manager
+    participant LLMCtrl as llmisvc-controller-manager
+    participant GW as Platform Gateway (Envoy)<br/>443/TCP TLS
+    participant EPP as EPP scheduler<br/>InferencePool ext-proc
+    participant Pod as Model server / vLLM pod<br/>8080 or 8000/8443 TCP
+    participant SI as storage-initializer
+    participant Store as S3 / GCS / Azure / HF / OCI<br/>443/TCP HTTPS
+    participant Router as IG router<br/>8080/TCP
+
+    Note over RHOAI,Module: Flow 3 - Module installation
+    RHOAI->>API: Create Kserve default-kserve<br/>HTTPS TLS, operator SA
+    API-->>Module: Watch event
+    Module->>API: SSA rendered manifests: kserve, odh-model-controller,<br/>optional WVA / ModelExpress, dashboards<br/>SA kserve-module-controller-manager
+    Module->>API: Update Kserve status and releases
+
+    Note over User,Store: Flow 1 - InferenceService deployment and model loading
+    User->>API: Create InferenceService<br/>HTTPS TLS 1.2+, user Bearer token
+    API->>WH: Defaulter + validator<br/>HTTPS service-ca TLS
+    WH-->>API: Admission response (failurePolicy Fail)
+    API-->>Ctrl: Watch event
+    Ctrl->>API: Create Deployment, Service, HTTPRoute, HPA/KEDA<br/>SA token
+    API->>WH: /mutate-pods
+    WH-->>API: Inject storage-initializer, agent, metrics aggregator
+    SI->>Store: Download model<br/>HTTPS TLS (verify configurable), creds from Secret/SA
+    Store-->>SI: Model artifacts
+    Client->>GW: HTTPS 443 inference request<br/>Gateway auth policy
+    GW->>Pod: HTTPRoute → Service 8080/TCP<br/>HTTP / h2c
+    Pod-->>GW: Prediction
+    GW-->>Client: Response
+
+    Note over LLMCtrl,Pod: Flow 2 - LLMInferenceService request path (llm-d)
+    LLMCtrl->>API: Create Deployment/LWS, InferencePool, EPP,<br/>HTTPRoute, NetworkPolicy, DestinationRule
+    Client->>GW: HTTPS 443<br/>Kuadrant AuthPolicy / token
+    GW->>EPP: ext-proc gRPC<br/>TLS when enabled
+    EPP-->>GW: Selected endpoint
+    GW->>Pod: HTTPS 8000/8443 TCP to vLLM decode<br/>or routing sidecar → prefill (LLMISVC TLS on by default)
+    Pod-->>GW: Completion (streamed)
+    GW-->>Client: Response
+    EPP->>Pod: Scrape metrics HTTPS<br/>skip-verify unless cert rotation supported
+
+    Note over Client,Router: Flow 4 - InferenceGraph request
+    Client->>Router: Route 443 → 8080/TCP<br/>Bearer token, optional router TLS
+    Router->>API: TokenReview + SubjectAccessReview<br/>Router SA
+    API-->>Router: Allowed / 401
+    Router->>Pod: Step InferenceService calls<br/>HTTP/HTTPS, forwarded headers
+    Pod-->>Router: Step result
+    Router-->>Client: Graph result

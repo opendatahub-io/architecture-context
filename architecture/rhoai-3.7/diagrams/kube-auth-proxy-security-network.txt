@@ -1,0 +1,122 @@
+kube-auth-proxy - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kube-auth-proxy.md  (commit 798710c, branch rhoai-3.7)
+NOTE: The repo ships no production Deployment/Service/RBAC/NetworkPolicy manifests.
+      Deployment topology below reflects the RHOAI 3.x pattern (rhods-operator deploys
+      the proxy behind data-science-gateway). Example-only values are marked (example).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [User Browser]                       [Programmatic Client (pod / CLI)]      │
+│         │                                        │                           │
+│         │ Port: 443/TCP                          │ Port: 443/TCP (Gateway)   │
+│         │ Protocol: HTTPS                        │   or 4180/TCP (direct)    │
+│         │ Encryption: TLS 1.2+                   │ Auth: Bearer SA token /   │
+│         │ Auth: none / session cookie            │   OIDC JWT / OCP token    │
+│         ▼                                        ▼                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (operator-managed, not defined in this repo)                        │
+│                                                                              │
+│  [RHOAI Gateway - Envoy (data-science-gateway, Gateway API)]                 │
+│  - Port: 443/TCP HTTPS, TLS terminated at Gateway                            │
+│  - EnvoyFilter ext_authz -> kube-auth-proxy                                  │
+│  - (example alternative: OpenShift Route, edge TLS, 443 -> Service 80->4180) │
+│         │                                        │                           │
+│         │ Port: 4180/TCP (or HTTPS if TLS        │ Port: component port      │
+│         │   cert/key configured)                 │ Protocol: HTTP(S)         │
+│         │ Protocol: HTTP(S)                      │ Encryption: per           │
+│         │ Encryption: deployment-dependent       │   DestinationRule         │
+│         │ Path: GET /oauth2/auth (ext_authz)     │ Auth: identity headers    │
+│         │ Auth: forwarded cookie / bearer        │   (after 202 from proxy)  │
+│         ▼                                        ▼                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (namespace chosen by deploying operator)                   │
+│                                                                              │
+│  [kube-auth-proxy]                               [Backend component /        │
+│  - Image: quay.io/rhoai/odh-kube-auth-proxy-rhel10   upstream application]   │
+│  - Runs as UID 1001, entrypoint /bin/kube-auth-proxy                         │
+│  - HTTP listener: 127.0.0.1:4180 (default --http-address)                    │
+│  - HTTPS listener: :443 (only with --tls-cert-file/--tls-key-file),          │
+│      TLS 1.2 min default; insecure cipher names accepted by config           │
+│  - Metrics: --metrics-address / --metrics-secure-address (unset by default), │
+│      /metrics has NO auth                                                    │
+│  - Unauthenticated: /ping, /ready, /robots.txt, /oauth2/sign_in,             │
+│      /oauth2/start, /oauth2/static/*, --skip-auth-route matches              │
+│  - Authenticated: /*, /oauth2/auth (202/401), /oauth2/userinfo,              │
+│      /oauth2/sign_out                                                        │
+│  - AUTHENTICATION ONLY - no SubjectAccessReview / RBAC authorization         │
+│         │                                                                    │
+│         │ (a) Upstream:  --upstream URL, HTTP/HTTPS, optional TLS,           │
+│         │     identity headers X-Forwarded-* / X-Auth-Request-*,             │
+│         │     optional HMAC signature (--signature-key)                      │
+│         │ (b) Redis/Valkey (optional): 6379/TCP typical, redis:// or         │
+│         │     rediss://, optional TLS (--redis-ca-path), password/ACL        │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [Kubernetes / OpenShift API Server]                                         │
+│  - Port: 443 or 6443/TCP, HTTPS                                              │
+│  - Encryption: TLS (SA CA bundle, client-go defaults)                        │
+│  - Auth: proxy ServiceAccount token (TokenReview create)                     │
+│          end-user token (users/~ get, OAuthAccessToken delete)               │
+│  - Calls: POST authentication.k8s.io/v1 tokenreviews                         │
+│           GET  /apis/user.openshift.io/v1/users/~                            │
+│           DELETE /apis/oauth.openshift.io/v1/oauthaccesstokens/sha256~...    │
+│  - CA rotation: client-go does NOT reload CA -> pod restart required         │
+│                                                                              │
+│  [OpenShift OAuth Server]                                                    │
+│  - Port: 443/TCP, HTTPS                                                      │
+│  - Encryption: TLS (SA CA / --provider-ca-file / system store),              │
+│      NO explicit MinVersion (Go default; restricted under strictfipsruntime) │
+│  - Auth: client ID system:serviceaccount:<ns>:<sa>, SA token as secret       │
+│  - Discovery: /.well-known/oauth-authorization-server                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [OIDC Issuer - e.g. Keycloak, Entra ID]  (when --provider=oidc, default)    │
+│  - Port: 443/TCP, HTTPS                                                      │
+│  - Encryption: TLS 1.2+ when custom CA configured                            │
+│  - Auth: client ID / client secret (flag, env or --client-secret-file)       │
+│  - Calls: discovery, JWKS, token, refresh, end-session                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Authentication Mechanisms:
+- Session cookie (AES-CFB encrypted, HMAC-SHA256 signed)  -> session chain
+- Bearer OIDC JWT       -> go-oidc verifier (JWKS signature, iss/aud/exp)
+- Bearer OpenShift token -> OpenShift provider ValidateSession (users/~)
+- Bearer K8s SA token   -> TokenReviewValidator (opt-in --enable-k8s-token-validation)
+    * singleflight dedup, SHA-256 cache keys, cache TTL 10s (--kube-api-cache-ttl)
+    * revoked token may remain valid up to cache TTL
+    * QPS/Burst via --kube-api-qps / --kube-api-burst (default 100)
+    * without --kubernetes-audiences ANY valid cluster SA token authenticates
+- Allow-lists only: email-domain, authenticated-emails-file, htpasswd, allowed-groups
+
+RBAC Summary (not shipped in repo; must be granted by deploying operator):
+- ClusterRole: (required) e.g. system:auth-delegator
+  - API Groups: authentication.k8s.io
+  - Resources: tokenreviews
+  - Verbs: create
+- ServiceAccount annotation: serviceaccounts.openshift.io/oauth-redirectreference
+  (SA acts as OpenShift OAuth client)
+
+Service Mesh / Gateway Configuration:
+- Defined by rhods-operator, not in this repo (Gateway, HTTPRoute, EnvoyFilter ext_authz)
+- /oauth2/auth deliberately outside no-cache subrouter (cacheable briefly)
+- No NetworkPolicy shipped
+
+Secrets:
+- kube-auth-proxy-secret (example, Opaque) - cookie-secret; manual/operator; no rotation
+- OIDC client secret (file or env)          - OAuth client credential; operator; no rotation
+- ServiceAccount token (projected)          - OpenShift OAuth client secret + API auth; auto-rotated
+- TLS cert/key (kubernetes.io/tls)          - HTTPS listener; e.g. service-ca; provisioner-dependent
+- Redis password (env/flag)                 - Redis auth; manual; no rotation
+- /etc/ssl/private/jwt_signing_key.pem      - EMPTY placeholder baked into image (upstream artifact)
+
+Crypto / FIPS Notes:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime -tags strictfipsruntime, dynamic OpenSSL
+- Base: ubi10/ubi-minimal:10.2 (digest-pinned); check-payload in CI and Konflux
+- Redis tickets AES-GCM; CSRF cookie AES-CFB; PKCE S256
+- Risks: SHA-1 {SHA} htpasswd accepted; insecure TLS cipher names accepted;
+  opt-in InsecureSkipVerify (--ssl-insecure-skip-verify,
+  --ssl-upstream-insecure-skip-verify, --redis-insecure-skip-tls-verify)

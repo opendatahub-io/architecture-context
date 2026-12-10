@@ -1,0 +1,148 @@
+llm-d-router - Security Network Diagram (SAR)
+Source: architecture/rhoai-3.7/llm-d-router.md (upstream llm-d/llm-d-router main @ b1cf514)
+Deployment: Helm charts (Gateway mode recommended); in RHOAI it is provisioned by KServe LLMInferenceService
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Client]                                                                    │
+│      │                                                                       │
+│      │ Port: 443/TCP                                                         │
+│      │ Protocol: HTTPS                                                       │
+│      │ Encryption: TLS (Gateway-defined)                                     │
+│      │ Auth: Gateway-defined (not enforced by llm-d-router)                  │
+│      ▼                                                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Shared Gateway)                                                    │
+│                                                                              │
+│  [Gateway - Envoy / Istio / AgentGateway / OpenShift Gateway API]            │
+│  - HTTPRoute <release> (gateway.networking.k8s.io/v1) → InferencePool backend│
+│  - Calls EPP through ext_proc for every inference request                    │
+│      │                                                                       │
+│      │ Port: 9002/TCP  (Service <release>-epp, appProtocol h2c)              │
+│      │ Protocol: gRPC (HTTP/2) ext_proc, FULL_DUPLEX_STREAMED                │
+│      │ Encryption: TLS 1.2+ (self-signed RSA-4096, 10y, no SANs by default)  │
+│      │ Istio DestinationRule: tls.mode SIMPLE, insecureSkipVerify: true      │
+│      │ Auth: NONE by default; optional mTLS via --client-ca-file             │
+│      ▼                                                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - Release / InferencePool namespace                        │
+│  (No NetworkPolicy or AuthorizationPolicy shipped in charts)                 │
+│                                                                              │
+│  [EPP - Endpoint Picker]                                                     │
+│  - Image: ghcr.io/llm-d/llm-d-router-endpoint-picker:main (distroless)       │
+│  - ServiceAccount: <epp>                                                     │
+│  - Listeners:                                                                │
+│      9002/TCP gRPC ext_proc   TLS 1.2+          optional mTLS                │
+│      9003/TCP gRPC health     plaintext         none                         │
+│      9090/TCP HTTP(S) metrics TLS if cert dir   TokenReview + SAR            │
+│      5557/TCP ZMQ KV events   plaintext         none                         │
+│  - HA: active/passive via Lease leader election (standby = NotReady)         │
+│  - Strips client-supplied routing headers (PR #3090)                         │
+│  - Verifies HMAC-SHA256 x-llm-d-trusted-caller-auth (±60s skew, key ≥32B)    │
+│      │                                                                       │
+│      │ Response: header mutation selecting endpoint                          │
+│      │ (+ x-prefiller-host-port, x-encoder-hosts-ports)                      │
+│      ▼                                                                       │
+│  Gateway forwards request to selected endpoint                               │
+│      │                                                                       │
+│      │ Port: 8000/TCP                                                        │
+│      │ Protocol: HTTP/HTTPS (sidecar: HTTPS TLS 1.2+ by default)             │
+│      │ Encryption: Deployment-defined                                        │
+│      │ Auth: NONE                                                            │
+│      ▼                                                                       │
+│  [Decode model-server pod]                                                   │
+│    ┌──────────────────────────────────────────────────────────────────┐      │
+│    │ [pd-sidecar] 8000/TCP HTTPS TLS 1.2+, no auth                    │      │
+│    │   - metrics port disabled by default (--metrics-port=0)          │      │
+│    │   - --enable-ssrf-protection=false by default (warning only)     │      │
+│    │        │ 8200/TCP HTTP, localhost, no auth                       │      │
+│    │        ▼                                                         │      │
+│    │ [Local decoder vLLM/SGLang]                                      │      │
+│    └──────────────────────────────────────────────────────────────────┘      │
+│      │                                                                       │
+│      │ Port: header-supplied host:port (x-prefiller-host-port)               │
+│      │ Protocol: HTTP/HTTPS                                                  │
+│      │ Encryption: optional TLS; per-stage --tls-insecure-skip-verify        │
+│      │ Auth: NONE (SSRF allowlist from InferencePool Pods only if enabled)   │
+│      ▼                                                                       │
+│  [Remote prefill / encode workers]                                           │
+│      │ KV transfer: NIXL / Mooncake / MoRI-IO / shared storage               │
+│      │ Ports: 8998, 14579 (connector defaults); encryption connector-specific│
+│      │ Auth: NONE                                                            │
+│                                                                              │
+│  [Coordinator] (optional)                                                    │
+│  - Inbound: 8080/TCP HTTPS TLS 1.2+, auth NONE (relies on network policy)    │
+│  - Metrics: 9090/TCP HTTP(S), auth NONE                                      │
+│      │ → Rendering service   8080/TCP HTTP, no TLS (default), no auth        │
+│      │ → Inference gateway   80/TCP  HTTP, no TLS (default),                 │
+│      │                       HMAC-SHA256 x-llm-d-trusted-caller-auth         │
+│      │ → Redis (async)       configured, RESP, per-URL TLS, URL credentials  │
+│                                                                              │
+│  [EPP egress - in-cluster]                                                   │
+│      → Model-server /metrics  pool port (e.g. 8000) HTTP/HTTPS,              │
+│                               InsecureSkipVerify=true by default, no auth    │
+│      → DCGM data source       HTTPS, InsecureSkipVerify=true by default      │
+│      → vLLM render service    8000/TCP HTTP/HTTPS, optional TLS/mTLS         │
+│      → Latency predictor      8000, 8001+/TCP HTTP, no TLS, no auth          │
+│      → Redis 7.4+ (alpha)     configured, RESP, rediss:// optional           │
+│      → OTel Collector         4317/TCP OTLP/gRPC, configured                 │
+│                                                                              │
+│  [Prometheus / Prometheus Operator]                                          │
+│      → EPP /metrics 9090/TCP, Bearer SA token (TokenReview + SAR)            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE                                                               │
+│                                                                              │
+│  [Kubernetes API] 6443/TCP HTTPS TLS 1.2+                                    │
+│  - EPP: ServiceAccount token; watch InferencePool, Pods, InferenceObjective, │
+│    InferenceModelRewrite; Leases + events for leader election                │
+│  - pd-sidecar: in-cluster SA / kubeconfig; watches named InferencePool and   │
+│    Pods only when --enable-ssrf-protection is set                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [External media URLs] (coordinator replace-media-urls step)                 │
+│  - 443/TCP HTTPS, TLS with system CAs, no auth                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+TLS Posture (EPP, pd-sidecar, coordinator share internal/tls):
+- --secure-serving=true by default on all three listeners
+- TLS 1.2 minimum (lower rejected at parse time); TLS 1.3 optional; max unconstrained
+- k8s InsecureTLSCiphers rejected; metrics listeners fixed at TLS 1.2 + defaults
+- No cert mounted → self-signed RSA-4096, 10-year, no SANs → peers must skip verification
+- Cert reload: EPP with --enable-cert-reload (fsnotify); sidecar/coordinator always reload
+
+RBAC Summary (ServiceAccount <epp>):
+- ClusterRole <cluster-rbac-name> (only when router.monitoring.prometheus.auth.enabled)
+  - authentication.k8s.io tokenreviews: create
+  - authorization.k8s.io subjectaccessreviews: create
+  - nonResourceURLs /metrics: get (for Prometheus Operator)
+  - Bound via ClusterRoleBinding <cluster-rbac-name>
+- Role <epp>-sa (namespaced): "" pods: get, watch, list
+- Role <epp>-non-sa (namespaced):
+  - llm-d.ai inferenceobjectives, inferencemodelrewrites: get, watch, list
+  - inference.networking.k8s.io inferencepools: get, watch, list
+- Role <epp>-leader-election (namespaced):
+  - coordination.k8s.io leases: get, list, watch, create, update, patch, delete
+  - "" events: create, patch
+- All reconcilers are read-only watchers; nothing outward is reconciled.
+
+Service Mesh / Gateway Configuration:
+- Istio DestinationRule <release>-epp → <epp>.<ns>.svc.cluster.local:9002
+  tls.mode: SIMPLE, insecureSkipVerify: true
+- No PeerAuthentication, AuthorizationPolicy or NetworkPolicy shipped
+
+Secrets:
+- <metricsReaderSecretName> (kubernetes.io/service-account-token) - Prometheus bearer token; Helm; no rotation
+- Serving cert at --cert-path (kubernetes.io/tls expected) - EPP/sidecar/coordinator TLS; user/cert-manager/platform
+- Trusted-caller keys (Opaque, env or file) - HMAC-SHA256 keys, newline-separated for manual rotation
+- Redis URL credentials (Opaque) - user provided; no rotation
+
+Security Observations:
+- ext_proc (9002), pd-sidecar (8000) and coordinator (8080) have no caller authentication by default.
+- SSRF: sidecar follows EPP-set routing headers; allowlist (--enable-ssrf-protection) is OFF by default,
+  so protection relies on EPP stripping client-supplied routing headers.
+- InsecureSkipVerify defaults: model-server metrics, DCGM, Istio DR toward EPP; optional per-stage in sidecar.
+- ZMQ KV events (5557) and gRPC health (9003) are plaintext and unauthenticated.
+- FIPS: upstream images are CGO_ENABLED=0 on distroless static (no OpenSSL) → would fail check-payload;
+  no .konflux Dockerfiles or Hermeto/rpms lock files on this branch.

@@ -1,0 +1,107 @@
+must-gather (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/must-gather.md
+Deployment: on-demand diagnostic container (no listener, no Service, no Ingress, no CRDs)
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  ADMIN WORKSTATION (Trusted operator)                                   │
+│                                                                         │
+│  [Cluster Admin - oc / kubectl client]                                  │
+│         │                                                               │
+│         │ Port: 6443/TCP                                                │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS                                               │
+│         │ Auth: User token                                              │
+│         │ Action: OCP - oc adm must-gather creates temp namespace + pod │
+│         │         xKS - kubectl apply Namespace/SA/ClusterRole/Job      │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                  │
+│                                                                         │
+│  [kube-apiserver]                                                       │
+│  - Port: 6443/TCP (external), 443/TCP (in-cluster kubernetes svc)       │
+│  - TLS; RBAC enforcement point                                          │
+│         │                         ▲                                     │
+│         │ (kubelet image pull)    │ Port: 443/TCP                       │
+│         │ Port: 443/TCP HTTPS     │ Protocol: HTTPS                     │
+│         │ Encryption: TLS         │ Encryption: TLS (crypto policy      │
+│         │ Auth: redhat-pull-secret│             DEFAULT:PQ)             │
+│         │ (xKS Job model)         │ Auth: ServiceAccount bearer token   │
+│         ▼                         │ Verbs: GET / LIST / WATCH only      │
+│  ┌──────────────────────────────┐ │                                     │
+│  │ EXTERNAL: registry.redhat.io │ │                                     │
+│  │ odh-must-gather-rhel9 image  │ │                                     │
+│  └──────────────────────────────┘ │                                     │
+├───────────────────────────────────┼─────────────────────────────────────┤
+│  NAMESPACE: must-gather (temporary, short-lived)                        │
+│                                   │                                     │
+│  [must-gather pod / Job pod]──────┘                                     │
+│  - Entrypoint: /usr/bin/gather (gather.sh)                              │
+│  - ServiceAccount: temp SA bound to cluster-admin (OCP)                 │
+│                    must-gather-sa -> must-gather-reader (xKS)           │
+│  - Image: registry.redhat.io/rhoai/odh-must-gather-rhel9                │
+│  - Base: ose-must-gather-rhel9:v4.22 (digest-pinned)                    │
+│  - Tools: oc, kubectl 1.33.3, helm v4.1.4 (Git LFS binary)              │
+│  - Listeners: NONE                                                      │
+│         │                                                               │
+│         │ Protocol: filesystem write                                    │
+│         │ Encryption: None                                              │
+│         ▼                                                               │
+│  [must-gather/ bundle  (OCP)  |  /tmp/must-gather  (xKS)]               │
+│  - Contains CRs and logs from ALL tenants                               │
+│  - OCP (oc adm inspect): Secret data redacted                           │
+│  - xKS (kubectl_inspect): Secret data INCLUDED, base64, no redaction    │
+│  - Helm `get values` output (may contain secrets) on both paths         │
+│         ▲                                                               │
+│         │ Port: 6443/TCP (OCP) / 443/TCP (xKS)                          │
+│         │ Protocol: HTTPS (exec stream: oc rsync / kubectl cp)          │
+│         │ Encryption: TLS                                               │
+│         │ Auth: User token                                              │
+│         │ xKS: must copy within the 600s sleep window                   │
+│  [Cluster Admin]                                                        │
+├─────────────────────────────────────────────────────────────────────────┤
+│  READ TARGETS (cross-tenant, via kube-apiserver)                        │
+│                                                                         │
+│  - redhat-ods-operator, redhat-ods-applications, redhat-ods-monitoring  │
+│  - rhods-notebooks, rhoai-model-registries, rhoai-data-registry         │
+│  - openshift-ingress, kuadrant-system, rhai-gitops (Helm)               │
+│  - rhai-cloudmanager-system, cert-manager, LWS, Batch Gateway (xKS)     │
+│  - Every namespace holding a component CR (user data-science projects)  │
+│  - All cluster-scoped resources (llm-d/gather_cluster.sh, OCP and xKS)  │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- OCP: oc adm must-gather binds its temporary SA to ClusterRole cluster-admin
+- xKS (README example, user-applied; repo ships no RBAC):
+  - ClusterRole: must-gather-reader
+    - API Groups: *
+    - Resources: *
+    - Verbs: get, list, watch
+  - ClusterRoleBinding: must-gather-reader-binding
+    - Role: must-gather-reader
+    - Subject: ServiceAccount must-gather/must-gather-sa
+
+Service Mesh Configuration:
+- None. No PeerAuthentication or AuthorizationPolicy; the tool only egresses
+  to the API server and is not part of the mesh.
+
+Secrets:
+- redhat-pull-secret (kubernetes.io/dockerconfigjson) - pull registry.redhat.io
+  image for the xKS Job; user-provisioned manually; no auto-rotation
+- (all namespace Secrets, read) - collected as YAML WITH data by kubectl_inspect
+  on xKS; Helm release storage Secrets read for `helm get values/manifest`
+
+Crypto / Supply Chain:
+- System crypto policy: DEFAULT:PQ (post-quantum hybrid KEX) for oc/kubectl/helm
+- No --insecure-skip-tls-verify; trust via kubeconfig CA / SA CA bundle
+- Konflux build hermetic (rpms.lock.yaml), digest-pinned bases, 4 arches
+- helm v4.1.4 is an upstream binary via Git LFS (not Red Hat FIPS build)
+- Upstream Containerfile curls kubectl/helm with no checksum (dev build only)
+
+Key Security Risks:
+1. xKS bundles can contain unredacted Secret payloads (TLS keys, registry
+   credentials, cloud/API tokens) - xks_util.sh:3-42
+2. gather_cluster.sh dumps all cluster-scoped resources (e.g. OAuthClient
+   secret fields on OCP)
+3. Helm values saved to bundle may contain secrets - common.sh:78-86
+4. Bundle aggregates all tenants' data; access control over the bundle is
+   outside the tool. README advises must-gather-clean but tool does not sanitize

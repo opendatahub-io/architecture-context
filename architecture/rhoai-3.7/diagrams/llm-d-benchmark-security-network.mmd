@@ -1,0 +1,64 @@
+graph TB
+    subgraph ClientZone["CLIENT ZONE (workstation / CI runner - user identity)"]
+        CLI["llmdbenchmark CLI<br/>kubectl / oc / helm / helmfile<br/>kubeconfig: cluster-admin for infra,<br/>namespace-admin for runs"]
+    end
+
+    subgraph ClusterZone["CLUSTER (no NetworkPolicy - all pods reachable cluster-wide)"]
+        APIServer["Kubernetes API Server<br/>6443/TCP HTTPS<br/>RBAC enforcement"]
+
+        subgraph NS["Namespace: llmdbench (PodSecurity audit/warn: privileged)"]
+            Harness["Harness Pod (ephemeral)<br/>SA: inference-perf-runner<br/>Role: inference-perf-job-creator<br/>SCC: restricted<br/>may hold driver kubeconfig"]
+            DataPod["Data-access Pod + ClusterIP Svc<br/>rsync 20873/TCP<br/>NO auth, NO TLS<br/>read-only /requests"]
+            PVC[("Workload PVC")]
+            subgraph SUT["Stack Under Test"]
+                GW["Gateway / HTTPRoute<br/>80/TCP HTTP<br/>timeout 300s"]
+                EPP["EPP / InferencePool<br/>/metrics Bearer"]
+                VLLM["vLLM pods<br/>8000/TCP HTTP<br/>SA: modelservice<br/>Role: pod-self-labeler"]
+                Prism["Prism (optional)<br/>Svc 80/TCP to 8080<br/>no auth"]
+            end
+        end
+
+        subgraph Scaffold["util/deploy scaffold (NOT used by CLI)"]
+            ScaffoldSvc["StatefulSet + Svc 8080/TCP<br/>Route edge TLS 443<br/>pods/exec to system:authenticated"]
+        end
+    end
+
+    subgraph ExternalSvc["EXTERNAL SERVICES (Internet)"]
+        HF["huggingface.co<br/>443/TCP TLS 1.2+<br/>HF_TOKEN"]
+        GCS["storage.googleapis.com<br/>443/TCP TLS 1.2+<br/>Google ADC"]
+        S3["S3 endpoints<br/>443/TCP TLS 1.2+<br/>AWS creds"]
+        PrismExt["prism.llm-d.ai<br/>443/TCP TLS<br/>no auth"]
+        Tel["Telemetry Receiver<br/>443/TCP TLS<br/>Bearer OIDC"]
+        Charts["Chart repos / ghcr.io /<br/>raw.githubusercontent.com<br/>443/TCP TLS, no auth"]
+    end
+
+    CLI -->|"HTTPS/6443<br/>TLS - verify SKIPPED on token login<br/>kubeconfig / Bearer"| APIServer
+    CLI -->|"HTTPS/6443 exec stream<br/>kubectl cp"| DataPod
+    Harness -->|"HTTPS/6443<br/>TLS<br/>SA token or driver kubeconfig"| APIServer
+    VLLM -->|"HTTPS/443<br/>TLS - CERT_NONE if no CA<br/>Bearer / SA token"| APIServer
+    Harness -->|"HTTP/80 plaintext<br/>None or Bearer HARNESS_API_KEY"| GW
+    GW --> EPP
+    EPP -->|HTTP/8000| VLLM
+    Harness -->|"HTTP/8000 /metrics"| VLLM
+    Harness -->|"HTTP(S) /metrics<br/>Bearer SA token"| EPP
+    Harness -->|file| PVC
+    DataPod -->|file| PVC
+
+    CLI -->|"HTTPS/443 HF_TOKEN"| HF
+    Harness -->|"HTTPS/443 HF_TOKEN"| HF
+    CLI -->|"HTTPS/443 ADC"| GCS
+    Harness -.->|"HTTPS/443 optional"| GCS
+    Harness -.->|"HTTPS/443 optional"| S3
+    CLI -.->|"HTTPS/443 read fallback"| PrismExt
+    CLI -.->|"HTTPS/443 Bearer OIDC"| Tel
+    CLI -->|"HTTPS/443 chart + CRD fetch"| Charts
+
+    classDef client fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef cluster fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+
+    class CLI client
+    class APIServer,Harness,PVC,GW,EPP,VLLM,Prism cluster
+    class DataPod,ScaffoldSvc risk
+    class HF,GCS,S3,PrismExt,Tel,Charts externalservice

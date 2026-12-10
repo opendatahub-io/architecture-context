@@ -1,0 +1,161 @@
+vllm-cpu (odh-vllm-cpu runtime image) - Security Network Diagram
+Source: architecture/rhoai-3.7/vllm-cpu.md  (branch rhoai-3.7, b1a35a1, vLLM 0.24.0)
+Scope: This repo ships a container image only. Ingress, Services, ServiceAccounts,
+       RBAC and NetworkPolicy come from KServe / odh-model-controller / the platform.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [External Client]                                                           │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: Platform token (platform-defined)                            │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform-owned, not defined in this repo)                          │
+│                                                                              │
+│  [RHOAI Gateway / Route (KServe)]                                            │
+│  - TLS termination: TLS 1.2+                                                 │
+│  - AuthN/AuthZ: Authorino or kube-rbac-proxy (per KServe configuration)      │
+│         │                                                                    │
+│         │ Port: 8000/TCP                                                     │
+│         │ Protocol: HTTP (HTTPS only if --ssl-keyfile/--ssl-certfile set)    │
+│         │ Encryption: None by default                                        │
+│         │ Auth: Optional Bearer API key (VLLM_API_KEY / --api-key)           │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  IN-CLUSTER (Namespace: user namespace, one predictor per InferenceService)  │
+│                                                                              │
+│  [KServe predictor Service] (ClusterIP, 8000/TCP -> 8000, Internal)          │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [vllm-cpu predictor pod]                                                    │
+│  - Image: quay.io/rhoai/odh-vllm-cpu-rhel10 (label: rhoai/odh-vllm-cpu-rhel9)│
+│  - Arch: ppc64le (Power, VSX) / s390x (Z, VXE); Tech Preview                 │
+│  - Entrypoint: python -m vllm.entrypoints.openai.api_server                  │
+│  - User: UID 2000 / GID 0 (non-root)                                         │
+│  - ServiceAccount: provided by KServe (no K8s API access needed)             │
+│  - Base: registry.redhat.io/ubi9/ubi-minimal-pqc@sha256:8a842ac7... (pinned) │
+│                                                                              │
+│    Listeners:                                                                │
+│    - 8000/TCP  HTTP/WS   OpenAI/Anthropic/SageMaker/vLLM API, /metrics       │
+│    - 9256/TCP  HTTP      DP supervisor /health /ready /readyz                │
+│                          (optional, multi-port external-LB DP mode only)     │
+│    - 50051/TCP gRPC      NOT SHIPPED (vllm[grpc] extra not installed;        │
+│                          upstream uses add_insecure_port)                    │
+│                                                                              │
+│    Path-level auth on 8000/TCP:                                              │
+│    ┌────────────────────────────────────────────────────────────────────┐    │
+│    │ GUARDED (only if API key set): /v1/*, /v2/*, /inference/*          │    │
+│    │   Bearer key, SHA-256 + secrets.compare_digest, skips OPTIONS      │    │
+│    │ UNGUARDED even with API key (inference-capable / operational):     │    │
+│    │   /invocations, /pooling, /classify, /score, /rerank,              │    │
+│    │   /generative_scoring, /tokenize, /detokenize, /abort_requests,    │    │
+│    │   /scale_elastic_ep, /is_scaling_elastic_ep,                       │    │
+│    │   /start_profile, /stop_profile (when profiler configured)         │    │
+│    │ OPEN by design: /health, /ping, /metrics, /version, /load, /docs,  │    │
+│    │   /tokenizer_info                                                  │    │
+│    └────────────────────────────────────────────────────────────────────┘    │
+│         │                                                                    │
+│         │ Local IPC: ZMQ / multiprocessing (fork)                            │
+│         │ Encryption: None (in-pod)   Auth: None                             │
+│         ▼                                                                    │
+│  [vLLM V1 engine core + CPU workers]                                         │
+│  - KV/prefix cache shared by all callers of this instance                    │
+│  - Prefix-cache hash: SHA-256 (default)                                      │
+│                                                                              │
+│  [In-cluster caller]  --- 8000/TCP HTTP --->  UNGUARDED paths                │
+│   RISK: bypasses ingress auth and API key unless NetworkPolicy restricts it  │
+│                                                                              │
+│  [Prometheus / user-workload monitoring] --- 8000/TCP HTTP /metrics, no auth │
+│         │                                                                    │
+│         │ Egress (runtime)                                                   │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (runtime egress)                                          │
+│                                                                              │
+│  [huggingface.co]        443/TCP HTTPS TLS (system CA)  Auth: opt. HF_TOKEN  │
+│                          Model/tokenizer download (HF_HUB_OFFLINE=0 in image)│
+│  [S3-compatible endpoint] 443/TCP HTTPS TLS  Auth: S3 access key/secret      │
+│                          Tensorizer model loading (optional)                 │
+│  [modelscope.cn]         443/TCP HTTPS TLS  Auth: MODELSCOPE_API_TOKEN       │
+│                          Only if VLLM_USE_MODELSCOPE=true                    │
+│  [OTLP collector]        4317/4318 TCP gRPC/HTTP, configurable TLS/auth      │
+│                          Optional tracing (not on s390x)                     │
+│  [stats.vllm.ai]         443/TCP HTTPS - DISABLED (VLLM_NO_USAGE_STATS=1)    │
+│  (Alternative: KServe storage-initializer volume, local FS, no network)      │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  BUILD-TIME (Konflux, hermetic: false, platforms: linux/s390x, linux/ppc64le)│
+│                                                                              │
+│  [Konflux multi-arch pipeline] (.tekton synced from konflux-central)         │
+│         │                                                                    │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS  Auth: None        │
+│         ▼                                                                    │
+│  registry.redhat.io (UBI base, registry creds), dl.fedoraproject.org (EPEL), │
+│  github.com (git clone by tag: LLVM 15, protobuf v25.8, numba, llvmlite,     │
+│  numactl, torchvision, opencv ...), sh.rustup.rs (curl | sh), pypi.org,      │
+│  download.pytorch.org, wheels.developerfirst.ibm.com (IBM DevPI),            │
+│  packages.redhat.com (RHOAI index rhoai/3.5-EA2/cpu-ubi9 - stale for 3.7)    │
+│  Index strategy: --index-strategy unsafe-best-match                          │
+│         │                                                                    │
+│         │ Port: 443/TCP  HTTPS/TLS  Auth: Konflux push credentials           │
+│         ▼                                                                    │
+│  [quay.io/rhoai/odh-vllm-cpu-rhel10]                                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ClusterRoles, Roles, RoleBindings or ServiceAccounts in this repo.
+- Runtime pod ServiceAccount and RBAC are provisioned by KServe. vLLM makes no
+  Kubernetes API calls.
+- Build: RoleBinding build-pipeline-odh-vllm-cpu-v3-7 (Konflux tenant)
+  -> Konflux build pipeline role -> SA build-pipeline-odh-vllm-cpu-v3-7
+
+Authentication & Authorization:
+- /v1/*, /v2/*, /inference/* : Bearer API key via ASGI AuthenticationMiddleware
+  (server_utils.py:44); enabled only when --api-key / VLLM_API_KEY set.
+- Unguarded inference/operational paths: no auth, even with an API key.
+- Probe/metrics paths: intentionally open.
+- In RHOAI: platform auth (Gateway/Authorino or kube-rbac-proxy) at ingress.
+- CORS middleware installed (api_server.py:197).
+
+Service Mesh / Network Policy:
+- None defined in this repo. Tenant network isolation depends on platform
+  NetworkPolicy / Gateway configuration.
+
+TLS / Crypto:
+- In-process TLS off by default. Python ssl via uvicorn when enabled; min/max
+  version from uvicorn/OpenSSL defaults; --ssl-ciphers (TLS <=1.2 only);
+  ssl_cert_reqs=CERT_NONE by default; hot reload with --enable-ssl-refresh.
+- OpenSSL from UBI 9 minimal-pqc base (also explicitly installed on ppc64le).
+  No explicit FIPS opt-in; behavior follows host FIPS mode.
+- FIPS risk: hashlib.md5 without usedforsecurity=False in hf3fs_connector.py:1012
+  (connector not used on CPU by default). blake3/xxhash used for non-security hashing.
+
+Secrets:
+- VLLM_API_KEY / --api-key (env var / CLI arg) - Bearer keys; user via
+  ServingRuntime/InferenceService env; no rotation
+- HF_TOKEN (env var) - gated HF downloads; user Secret; no rotation
+- S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY / S3_ENDPOINT_URL (env) - tensorizer S3;
+  user Secret; no rotation
+- MODELSCOPE_API_TOKEN (env) - opt-in ModelScope; user; no rotation
+- TLS key/cert/CA files (--ssl-keyfile, --ssl-certfile, --ssl-ca-certs) - platform
+  (e.g. serving-cert) or user; reloaded on change if refresh enabled
+- {{ git_auth_secret }} (Tekton workspace) - Konflux git auth
+- OPENAI_API_KEY, GH_TOKEN/GITHUB_TOKEN, EXA_API_KEY - dev/benchmark only; not
+  used by serving path
+
+Supply-Chain / Build Risks:
+- All four hermeticity layers absent: no rpms.lock.yaml, no artifacts.lock.yaml,
+  no Hermeto/cachi2 prefetch, no Python lock file.
+- UV_EXTRA_INDEX_URL (IBM DevPI) and UV_INDEX_STRATEGY=unsafe-best-match are baked
+  into the runtime image environment (dependency-confusion risk for runtime pip).
+- EPEL release RPM installed in the ppc64le runtime stage.
+- Not on AIPCC CPU base image (rhai/base-image-cpu*); migration required.
+- Image name drift: pushed as -rhel10, labeled -rhel9, built on UBI 9.
+- Runtime stage: s390x `make -C /numactl install` on missing path; bash -c chain
+  without set -e; LD_PRELOAD tcmalloc set for all arches but gperftools only on
+  ppc64le.

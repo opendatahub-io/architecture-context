@@ -1,0 +1,222 @@
+RHODS-OPERATOR (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/rhods-operator.md (commit 4da7405, 3.7.0-ea.1)
+Mode shown: OpenShift, OcpRoute ingress mode (default), OpenShift OAuth or OIDC
+(XKS differences: gateway ns rh-ai-gateway, LoadBalancer Service instead of Route,
+ cert-manager certificates instead of service-ca, istio.io/gateway-controller)
+
+========================================================================================
+ A. USER TRAFFIC PATH (platform Gateway, authentication perimeter for all RHOAI UIs/APIs)
+========================================================================================
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                                │
+│                                                                                      │
+│  [User Browser / API client]                                                         │
+│         │                                                                            │
+│         │ Port: 443/TCP   Protocol: HTTPS                                            │
+│         │ Encryption: TLS (cluster default ingress cert)                             │
+│         │ Auth: none at this hop (session cookie / bearer carried through)           │
+│         ▼                                                                            │
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS EDGE (OpenShift Router)                                                     │
+│                                                                                      │
+│  [Route data-science-gateway]  host rh-ai.<apps-domain>                              │
+│  - TLS: reencrypt, insecureEdgeTerminationPolicy=Redirect                            │
+│  - Destination CA: service-ca (data-science-gateway-service-tls)                     │
+│  [Additional ingress Routes]   per GatewayConfig.spec.additionalIngresses, reencrypt │
+│         │                                                                            │
+│         │ Port: 443/TCP   Protocol: HTTPS                                            │
+│         │ Encryption: TLS reencrypt (service-ca)                                     │
+│         │ Auth: none                                                                 │
+│         ▼                                                                            │
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│  GATEWAY NAMESPACE: openshift-ingress                                                │
+│                                                                                      │
+│  [Gateway data-science-gateway] (GatewayClass data-science-gateway-class,            │
+│                                  controller openshift.io/gateway-controller/v1)      │
+│  - Listeners: https (443/TCP), optional https-legacy                                 │
+│  - Listener cert: data-science-gatewayconfig-tls (ingress copy / self-signed         │
+│    RSA-2048 1y / user-provided / cert-manager)                                       │
+│  - EnvoyFilter data-science-authn-filter:                                            │
+│      ext_authz -> https://kube-auth-proxy.<ns>.svc:8443/oauth2/auth                  │
+│      Lua: x-auth-request-access-token -> Authorization: Bearer,                      │
+│           x-forwarded-access-token; strips _oauth2_proxy cookies                     │
+│         │                                                                            │
+│         │ Port: 8443/TCP   Protocol: HTTPS                                           │
+│         │ Encryption: TLS SIMPLE (DestinationRule data-science-tls-rule)             │
+│         │             insecureSkipVerify: true  <-- in-cluster, service-ca cert      │
+│         │ Auth: OAuth2 session cookie or bearer JWT                                  │
+│         ▼                                                                            │
+│  [kube-auth-proxy]  (Deployment, 2 replicas, HPA 2-N)                                │
+│  - ServiceAccount: kube-auth-proxy                                                   │
+│  - Ports: 8443/TCP HTTPS (cert kube-auth-proxy-tls, service-ca), 9000/TCP HTTP       │
+│  - TLS min version / ciphers / curves from cluster APIServer TLS profile            │
+│  - Mode: --provider=openshift (OAuthClient data-science) or --provider=oidc          │
+│  - Cookies: secure, httponly, SameSite=Lax; --skip-jwt-bearer-tokens                 │
+│  - NetworkPolicy: ingress ONLY from gateway pods; egress {} (allow all)             │
+│  - ClusterRoleBinding kube-auth-proxy-tokenreview -> system:auth-delegator          │
+│         │                                   │                                        │
+│         │ (auth decision returned           │ Port: 443/TCP HTTPS, TLS               │
+│         │  to Envoy)                        │ Auth: OAuth/OIDC client credentials    │
+│         │                                   ▼                                        │
+│         │                    ┌────────────────────────────────────────┐              │
+│         │                    │ EXTERNAL IDENTITY                      │              │
+│         │                    │ - OpenShift OAuth server (system trust)│              │
+│         │                    │ - External OIDC IdP (system trust +    │              │
+│         │                    │   optional providerCASecretName;       │              │
+│         │                    │   verifyProviderCertificate default    │              │
+│         │                    │   true, may be disabled)               │              │
+│         │                    └────────────────────────────────────────┘              │
+│         │                                                                            │
+│  Envoy -> backend after successful ext_authz:                                        │
+│         │ Port: 8443/TCP or 443/TCP   Protocol: HTTPS                                │
+│         │ Encryption: TLS SIMPLE, insecureSkipVerify: true                           │
+│         │ Auth: user Bearer token (OAuth access token; OIDC: ID token unless         │
+│         │       passAccessToken)                                                     │
+│         ▼                                                                            │
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│  APPLICATIONS NAMESPACE: redhat-ods-applications (and component namespaces)          │
+│                                                                                      │
+│  [Component backends] attached via module-operator HTTPRoutes                        │
+│  - e.g. odh-dashboard, kube-rbac-proxy sidecars                                      │
+│  - Per-namespace authorization delegated to backends (SAR); Gateway only             │
+│    authenticates                                                                     │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+
+========================================================================================
+ B. LEGACY HOSTNAME REDIRECT PATH
+========================================================================================
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL: [Browser] rhods-dashboard.<apps> | data-science-gateway.<domain>          │
+│         │ Port: 443/TCP  HTTPS  TLS edge, HSTS preload   Auth: none                  │
+│         ▼                                                                            │
+│  INGRESS EDGE: [Routes rhods-dashboard, data-science-gateway (legacy)] edge TLS      │
+│         │ Port: 8080/TCP  HTTP  Encryption: NONE (plaintext in-cluster)  Auth: none  │
+│         ▼                                                                            │
+│  redhat-ods-applications: [dashboard-redirect nginx] (2 replicas)                    │
+│  - Service dashboard-redirect 8080/TCP ClusterIP                                     │
+│  - NetworkPolicy: ingress only from router                                           │
+│  - Responds: 301 -> https://rh-ai.<domain>$request_uri or HTML deprecation page      │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+
+========================================================================================
+ C. OPERATOR CONTROL PLANE
+========================================================================================
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE                                                               │
+│                                                                                      │
+│  [Admin oc/console] --6443/TCP HTTPS TLS1.2+ user token--> [kube-apiserver]          │
+│                                                                                      │
+│  [kube-apiserver]                                                                    │
+│         │ Port: 443/TCP -> 9443/TCP (webhook-service)   Protocol: HTTPS              │
+│         │ Encryption: TLS, cert redhat-ods-operator-controller-webhook-cert          │
+│         │             (service-ca, CA-injected); cluster TLS profile                 │
+│         │ Auth: API server client; TLS server identity                               │
+│         │ Paths: /mutate-* /validate-* (DSC, DSCI, GatewayConfig, legacy HWP/AP),    │
+│         │        /mutate-prometheus-monitors, /convert (Platform)                    │
+│         ▼                                                                            │
+├──────────────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: redhat-ods-operator                                             │
+│                                                                                      │
+│  [rhods-operator manager] (Deployment, 3 replicas, pod anti-affinity,                │
+│                            restricted-v2 SCC, readOnlyRootFilesystem)                │
+│  - ServiceAccount: redhat-ods-operator-controller-manager                            │
+│  - 9443/TCP HTTPS webhooks   (TLS profile; fallback TLS 1.2 intermediate)            │
+│  - 8443/TCP HTTPS metrics    (cert rhods-operator-metrics-tls; Bearer +              │
+│                               TokenReview + SAR; needs /metrics get)                 │
+│  - 8081/TCP HTTP  /healthz /readyz (no auth, kubelet)                                │
+│  - Init container copy-manifests: /opt/manifests-template -> emptyDir                │
+│         │                                                                            │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+                    │
+│         │ Auth: ServiceAccount token (rhods-operator-role, cluster-admin-equivalent) │
+│         ▼                                                                            │
+│  [kube-apiserver]  watch/SSA of DSC, DSCI, Platform, PlatformModule, module          │
+│                    operator Deployments/RBAC/CRDs, Gateway stack, TokenReview/SAR    │
+│                                                                                      │
+│  [Prometheus] --8443/TCP HTTPS Bearer--> [operator /metrics]                         │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+
+========================================================================================
+ SERVICES
+========================================================================================
+- redhat-ods-operator-controller-manager-metrics-service  ClusterIP 8443->8443 HTTPS  Bearer+SAR  Internal
+- webhook-service (redhat-ods-operator)                   ClusterIP 443->9443  HTTPS  kube-apiserver Internal
+- kube-auth-proxy (openshift-ingress)                     ClusterIP 8443 HTTPS, 9000 HTTP  ext_authz  Internal
+- data-science-gateway-data-science-gateway-class         ClusterIP (OcpRoute) / LoadBalancer (XKS) 443 HTTPS  External
+- dashboard-redirect (redhat-ods-applications)            ClusterIP 8080 HTTP  none  Internal (behind Route)
+
+========================================================================================
+ RBAC SUMMARY
+========================================================================================
+- ClusterRole rhods-operator-role (~99 rules) -> ClusterRoleBinding rhods-operator-rolebinding
+  -> SA redhat-ods-operator-controller-manager (redhat-ods-operator)
+  HIGH-PRIVILEGE RULES:
+  - rbac.authorization.k8s.io clusterroles, roles: bind, escalate, create, delete, ...
+  - rbac.authorization.k8s.io (cluster)rolebindings: full CRUD
+  - apiextensions.k8s.io customresourcedefinitions: full CRUD
+  - admissionregistration.k8s.io webhook configurations, VAPs: full CRUD
+  - security.openshift.io securitycontextconstraints: full CRUD
+  - core secrets, namespaces, serviceaccounts, services, pods, PVs/PVCs: full CRUD
+  - oauth.openshift.io oauthclients: full CRUD
+  - user.openshift.io groups/users: CRUD
+  - gateway.networking.k8s.io, networking.istio.io (envoyfilters, destinationrules),
+    route.openshift.io, networking.k8s.io, cert-manager.io: full CRUD
+  - components.platform.opendatahub.io (all component CRs), config/services/DSC/DSCI/
+    infrastructure.opendatahub.io: full CRUD
+  - authentication/authorization.k8s.io tokenreviews/subjectaccessreviews: create
+  - config.openshift.io apiservers, authentications, ingresses, ...: get/list/watch
+  => Effectively a cluster-admin-equivalent credential.
+- ClusterRole rhods-operator-metrics-reader: nonResourceURL /metrics get
+- ClusterRoleBinding kube-auth-proxy-tokenreview: system:auth-delegator -> SA kube-auth-proxy
+- Auth CR-driven (operands):
+  - data-science-admingroupcluster-role (CRB)  -> Auth adminGroups
+  - data-science-allowedgroupcluster-role (CRB) -> Auth allowedGroups (auths get/list/watch)
+  - data-science-admingroup-role (redhat-ods-applications) -> adminGroups
+  - data-science-admingroup-maas-role (models-as-a-service) -> adminGroups
+  - data-science-admingroup-kuadrant-role (kuadrant-system) -> adminGroups
+
+========================================================================================
+ ADMISSION WEBHOOKS (all failurePolicy: Fail)
+========================================================================================
+- DSC v2/v3 mutating + validating (singleton; v3 denies kueue Managed)
+- DSCI v1/v2 validating (singleton; blocks delete while DSC exists; v2 PEM-validates
+  customCABundle)
+- GatewayConfig validating
+- Legacy dashboard HardwareProfile / AcceleratorProfile validating
+- Platform v1alpha1 <-> v1alpha2 conversion (/convert)
+- servicemonitor-injector / podmonitor-injector mutating: NO namespace/object selector,
+  cluster-wide. If operator webhook is down, ServiceMonitor/PodMonitor creation fails
+  for ALL workloads (mitigated by 3 replicas + anti-affinity)
+
+========================================================================================
+ SERVICE MESH / GATEWAY CONFIGURATION
+========================================================================================
+- EnvoyFilter data-science-authn-filter: ext_authz to kube-auth-proxy :8443 /oauth2/auth
+- DestinationRule data-science-tls-rule: TLS SIMPLE on ports 8443 and 443,
+  insecureSkipVerify: true (Envoy -> kube-auth-proxy and Envoy -> backends)
+- HTTPRoute oauth-callback-route: PathPrefix /oauth2 -> kube-auth-proxy 8443
+- Auth mode from config.openshift.io/Authentication (OpenShift OAuth vs external OIDC)
+
+========================================================================================
+ SECRETS
+========================================================================================
+- redhat-ods-operator-controller-webhook-cert (kubernetes.io/tls) - webhook 9443; service-ca; auto-rotate
+- rhods-operator-metrics-tls (kubernetes.io/tls) - metrics 8443; service-ca; auto-rotate
+- kube-auth-proxy-creds (Opaque) - OAUTH2_PROXY_CLIENT_ID / CLIENT_SECRET / COOKIE_SECRET;
+  operator-generated via crypto/rand (OIDC secret from user clientSecretRef);
+  no rotation (SHA-256 hash annotation triggers rollout on change)
+- kube-auth-proxy-tls (kubernetes.io/tls) - proxy 8443; service-ca; auto-rotate
+- data-science-gateway-service-tls (kubernetes.io/tls) - Route reencrypt destination; service-ca; auto-rotate
+- data-science-gatewayconfig-tls (kubernetes.io/tls) - Gateway listener; ingress copy (re-synced)
+  / self-signed RSA-2048 365d (no rotation) / user-provided / cert-manager
+- GatewayConfig.spec.providerCASecretName (Opaque) - custom IdP CA; user-provided
+
+========================================================================================
+ CRYPTO / FIPS NOTES
+========================================================================================
+- manager: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, UBI 10 ubi-minimal (OpenSSL)
+- cloudmanager: CGO_ENABLED=${CGO_ENABLED} (undeclared ARG) and -tags strictfipsruntime
+  without GOEXPERIMENT -> weaker/inconsistent FIPS build
+- CSV annotation features.operators.openshift.io/fips-compliant: "false";
+  tls-profiles: "true"
+- TLS: webhook, metrics and kube-auth-proxy follow cluster APIServer TLS profile;
+  fallback TLS 1.2 intermediate ciphers

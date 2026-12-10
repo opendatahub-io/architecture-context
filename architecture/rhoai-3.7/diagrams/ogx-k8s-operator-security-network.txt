@@ -1,0 +1,187 @@
+ogx-k8s-operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/ogx-k8s-operator.md (39bdf9c, operator v0.17.2, OGX 1.4.1)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [External Client]                                                           │
+│     │                                         │                              │
+│     │ (A) Legacy mode                         │ (B) Praxis mode (Tech Prev.) │
+│     │ Port: 443/TCP                           │ Port: 443/TCP                │
+│     │ Protocol: HTTPS                         │ Protocol: HTTPS              │
+│     │ Encryption: TLS (externalAccess Secret) │ Encryption: TLS              │
+│     │ Auth: None at ingress                   │ Auth: Praxis-authenticated   │
+│     ▼                                         ▼                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (DMZ)                                                               │
+│                                                                              │
+│  [Ingress Controller / Router]               [Praxis Gateway]                │
+│  - Ingress: <ogxserver>-ingress              - Namespace: praxis-standalone  │
+│  - Host: spec.network.externalAccess.hostname- Outside this repo             │
+│  - TLS: edge termination (SIMPLE)            - Sets x-user-id / x-tenant-id  │
+│  - Created only in legacy mode with          │                               │
+│    hostname + TLS; deleted in Praxis mode    │                               │
+│     │                                         │                              │
+│     │ Port: 8321/TCP                          │ Port: 8321/TCP               │
+│     │ Protocol: HTTP                          │ Protocol: HTTP (HTTPS only if│
+│     │ Encryption: None                        │   OGX TLS set; not verified) │
+│     │ Auth: None (NP permits router NS)       │ Auth: upstream_header        │
+│     ▼                                         ▼                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACE (one per OGXServer)                                          │
+│                                                                              │
+│  [OGX Server Pod]  (Deployment <ogxserver>, Service <ogxserver>-service)     │
+│  - Image: odh-ogx-core (RELATED_IMAGE_ODH_OGX_CORE_IMAGE) or                 │
+│           docker.io/ogxai/distribution-*:1.4.1                               │
+│  - SA: <ogxserver> (RoleBinding → system:openshift:scc:nonroot-v2)           │
+│  - Ports: 8321/TCP HTTP (API), 9464/TCP HTTP (metrics)                       │
+│  - Restricted securityContext; PVC RWO 10Gi or external Postgres/Redis       │
+│  - config.yaml from immutable SHA-256-hashed ConfigMap                       │
+│  - NetworkPolicy (policyTypes: Ingress only, no egress policy):              │
+│      legacy: same NS + operator NS + router NSes → 8321                      │
+│      Praxis: Praxis pods + operator NS → 8321                                │
+│      monitoring NSes → 9464                                                  │
+│  - Praxis auth: upstream_header (x-user-id, x-tenant-id) + owner policy      │
+│     │                                                                        │
+│     │ Port: varies       Protocol: HTTPS / HTTP / PostgreSQL / Redis         │
+│     │ Encryption: per provider / connection string                           │
+│     │ Auth: provider API keys, DB credentials (Secrets, env-injected)        │
+│     ▼                                                                        │
+│  [Praxis Migration Job]  <ogxserver>-praxis-migration                        │
+│  - Runs `ogx migrate praxis` (--dry-run, then live), 3600s deadline          │
+│  - PRAXIS_DATABASE_URL from targetConnectionString Secret                    │
+│  - CA bundle mounted if present (odh-trusted-ca-bundle)                      │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: redhat-ods-applications (shared platform namespace)     │
+│                                                                              │
+│  [ogx-k8s-operator manager]                                                  │
+│  - Image: quay.io/rhoai/odh-ogx-k8s-operator-rhel10                          │
+│  - ServiceAccount: ogx-k8s-operator-controller-manager                       │
+│  - 9443/TCP HTTPS webhook   (TLS: cluster APIServer profile, service-ca)     │
+│  - 8443/TCP HTTPS metrics   (TLS service-ca; TokenReview + SAR)              │
+│      NOTE: plain HTTP, no auth if --metrics-cert-path is empty (non-OCP)     │
+│  - 8081/TCP HTTP probes     (/healthz, /readyz; no auth)                     │
+│  - Leader election lease 54e06e98.ogx.io                                     │
+│     │                                                                        │
+│     │ Status polling → OGX Service                                           │
+│     │ Port: 8321/TCP   Protocol: HTTP   Encryption: None   Auth: None        │
+│     │ Paths: /v1/health, /v1/providers, /v1/version (5s timeout)             │
+│     │                                                                        │
+│     │ Config label fetch → OCI registries                                    │
+│     │ Port: 443/TCP (80/TCP fallback)  Protocol: HTTPS → HTTP downgrade      │
+│     │ Encryption: TLS / None on fallback   Auth: Anonymous   1MB blob limit  │
+│                                                                              │
+│  [ogx-module]                                                                │
+│  - Image: odh-ogx-module-operator                                            │
+│  - ServiceAccount: operator                                                  │
+│  - 8443/TCP HTTPS metrics   (TLS APIServer profile; NO authn filter in code) │
+│  - 8081/TCP HTTP probes                                                      │
+│  - Applies root operator manifests from /manifests/ogx/ (rhoai overlay)      │
+│                                                                              │
+│  [Other pods in redhat-ods-applications]                                     │
+│  - Admitted to OGX :8321 by the operator-namespace NetworkPolicy peer        │
+│  - Could spoof x-user-id / x-tenant-id in Praxis mode                        │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                       │
+│                                                                              │
+│  [kube-apiserver]  6443/TCP HTTPS TLS                                        │
+│   ◄── operator, ogx-module: ServiceAccount tokens                            │
+│   ──► webhook: ogx-k8s-operator-webhook-service 443/TCP → 9443/TCP           │
+│        ValidatingWebhook vogxserver.kb.io, CREATE/UPDATE, failurePolicy Fail │
+│  [OpenShift APIServer config 'cluster']  TLS security profile source         │
+│  [OpenShift service-ca]  webhook + metrics serving certs, CA injection       │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING NAMESPACES                                                       │
+│                                                                              │
+│  [Prometheus / User Workload Monitoring]                                     │
+│   ──► OGX pod /metrics       9464/TCP  HTTP   None   No auth                 │
+│   ──► operator /metrics      8443/TCP  HTTPS  TLS    Bearer token            │
+│   ──► ogx-module /metrics    8443/TCP  HTTPS  TLS    None configured         │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [OCI registries: quay.io, docker.io]  anonymous config-label fetch          │
+│  [Model providers: vLLM, hosted APIs]  per-provider TLS + API keys           │
+│  [PostgreSQL / Redis]                  per connection string                 │
+│  [Praxis target DB]                    PostgreSQL, PRAXIS_DATABASE_URL       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Services:
+- ogx-k8s-operator-webhook-service                 ClusterIP 443/TCP → 9443  HTTPS  TLS (service-ca)
+- ogx-k8s-operator-controller-manager-metrics-service ClusterIP 8443/TCP     HTTPS  TLS, Bearer (TokenReview/SAR)
+- metrics-service (ogx-module)                     ClusterIP 8443/TCP        HTTPS  TLS, no auth in code
+- <ogxserver>-service                              ClusterIP 8321/TCP        HTTP   None / Praxis headers
+- <ogxserver> metrics port                         ClusterIP 9464/TCP        HTTP   None
+
+RBAC Summary:
+- ClusterRole: manager-role → SA ogx-k8s-operator-controller-manager (ClusterRoleBinding)
+  - core: configmaps, secrets, serviceaccounts, services, PVCs: create/delete/get/list/patch/update/watch
+  - core: pods, secrets: get/list/watch (cluster-wide Secret read)
+  - apps: deployments (full); replicasets (read)
+  - autoscaling: HPAs; batch: jobs; policy: PDBs; networking.k8s.io: ingresses, networkpolicies (full)
+  - monitoring.coreos.com: servicemonitors, prometheusrules (full)
+  - rbac.authorization.k8s.io: rolebindings, roles (full); clusterroles (read);
+    clusterrolebindings (delete/get/list - legacy cleanup)
+  - ogx.io: ogxservers (full), /status, /finalizers
+  - apiextensions.k8s.io: CRDs (read); config.openshift.io: apiservers (read)
+  - security.openshift.io: securitycontextconstraints (use)
+- ClusterRole: manager-cluster-role (ogx-module) → SA operator
+  - apiextensions.k8s.io: customresourcedefinitions - create/delete/...
+  - admissionregistration.k8s.io: validatingwebhookconfigurations - create/delete/...
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings - create/delete/...
+    ** Effective privilege escalation path: can grant itself any permission. **
+  - components.platform.opendatahub.io: ogxs (full), /status, /finalizers
+  - plus workload kinds mirrored from manager-role; secrets read; SCC use
+- ClusterRoles: metrics-auth / proxy-role, metrics-auth-role (ogx-module): tokenreviews, subjectaccessreviews create
+- ClusterRole: ogx-k8s-operator-tls-profile: config.openshift.io apiservers get/list/watch
+- User-facing: ogxserver-editor-role, ogxserver-viewer-role,
+  components-ogx-admin-role (*), components-ogx-editor-role, components-ogx-viewer-role
+- Role: leader-election-role (operator NS / module NS): configmaps, events, leases
+- Per instance: RoleBinding <ogxserver> → system:openshift:scc:nonroot-v2 for SA <ogxserver>
+
+NetworkPolicy (generated per OGXServer, pkg/deploy/plugins/networkpolicy_transformer.go):
+- policyTypes: Ingress only (no egress restriction)
+- Legacy: same namespace, operator namespace, router namespaces → 8321
+- Praxis: Praxis selector (praxis-standalone) and operator namespace → 8321
+- Monitoring namespaces → 9464
+- spec.network.policy.enabled=false accepted with webhook warning only
+  (removes the Praxis identity boundary)
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy; in-cluster OGX traffic is plaintext HTTP.
+
+Secrets:
+- ogx-k8s-operator-webhook-cert (kubernetes.io/tls) - webhook cert; service-ca or cert-manager; auto-rotate
+- ogx-k8s-operator-controller-manager-metrics-service-tls (kubernetes.io/tls) - metrics cert
+  (/etc/metrics-certs); service-ca; auto-rotate
+- spec.network.externalAccess.tls.secretName (kubernetes.io/tls) - Ingress TLS; user-managed
+- spec.network.tls.secretName (kubernetes.io/tls) - Praxis→OGX TLS; existence only checked,
+  no mount found (PLAUSIBLE)
+- spec.tls.identity key Secret (Opaque) - OGX outbound client identity; user
+- Storage connectionString Secrets (Opaque) - Postgres/Redis credentials; user
+- Praxis targetConnectionString Secret (Opaque) - PRAXIS_DATABASE_URL; user
+- Provider API-key Secrets (Opaque) - injected as env; user
+- Operator caches only ConfigMaps/Secrets labeled ogx.io/watch=true
+
+TLS / Crypto:
+- Webhook and metrics use cluster APIServer TLS profile (pkg/tls); Go-supported ciphers;
+  curves incl. X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024; Intermediate fallback;
+  process restarts on profile change
+- Stdlib crypto only (crypto/tls, crypto/x509, sha256); no InsecureSkipVerify, MD5, SHA-1
+- Custom CA bundle: odh-trusted-ca-bundle → /etc/ssl/certs/ca-bundle/ca-bundle.crt
+  (validated: max 10MB, 1000 certs)
+- FIPS: Konflux build CGO_ENABLED=1 (dynamic) on ubi10/ubi-minimal 10.2; no
+  GOEXPERIMENT=strictfipsruntime in Konflux Dockerfiles; OpenSSL from base (unverified)
+
+Key Risks:
+1. OCI fetcher HTTPS→HTTP downgrade (pkg/config/oci_fetcher.go:145-169) - forged config labels
+2. Praxis header trust depends solely on NetworkPolicy; operator-NS peer admits all pods in
+   redhat-ods-applications; policy can be disabled
+3. Operator→OGX status polling is plaintext even when TLS configured
+4. ogx-module metrics TLS but unauthenticated (PLAUSIBLE)
+5. ogx-module manager-cluster-role can create ClusterRoles/ClusterRoleBindings (escalation)
+6. No egress NetworkPolicy for OGX pods

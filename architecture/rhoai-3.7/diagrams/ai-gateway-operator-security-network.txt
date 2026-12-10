@@ -1,0 +1,161 @@
+ai-gateway-operator (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/ai-gateway-operator.md (commit 626a87b, branch rhoai-3.7)
+
+ai-gateway-operator is a control-plane module operator. It serves NO user traffic and
+creates no Routes, HTTPRoutes or Gateways. Its only listeners are health (8081) and
+metrics (8443). Its only egress is the Kubernetes API server.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE                                                         │
+│                                                                                │
+│  [Kubernetes API server]  6443/TCP HTTPS, TLS 1.2+                             │
+│        ▲            ▲                       │                                  │
+│        │            │                       │ Admission call                   │
+│        │            │                       │ Port: 443/TCP → 9443/TCP         │
+│        │            │                       │ Protocol: HTTPS                  │
+│        │            │                       │ Encryption: TLS (service-ca cert │
+│        │            │                       │   maas-controller-webhook-cert)  │
+│        │            │                       │ failurePolicy: Fail              │
+│        │            │                       ▼                                  │
+├────────┼────────────┼──────────────────────────────────────────────────────────┤
+│  NAMESPACE: redhat-ods-applications (internal)                                 │
+│        │            │                                                          │
+│        │            │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+     │
+│        │            │ Auth: rhods-operator SA token                            │
+│        │            │ Action: apply overlays/rhoai, create AIGateway           │
+│        │            │         default-aigateway, read status into DSC         │
+│        │       [rhods-operator]                                                │
+│        │                                                                       │
+│        │ Port: 6443/TCP                                                        │
+│        │ Protocol: HTTPS                                                       │
+│        │ Encryption: TLS 1.2+                                                  │
+│        │ Auth: ServiceAccount token (ai-gateway-operator)                      │
+│        │ Actions: watch, SSA apply, status patch, GC, TLS profile reads,       │
+│        │          TokenReview / SubjectAccessReview                            │
+│        │                                                                       │
+│  [ai-gateway-operator Pod]                                                     │
+│  - ServiceAccount: ai-gateway-operator                                         │
+│  - Image: quay.io/rhoai/odh-ai-gateway-operator-rhel10 (UBI 10, digest-pinned) │
+│  - Init container: copy-manifests (/manifests → emptyDir /opt/manifests)       │
+│  - SecurityContext: non-root (65532), read-only rootfs, drop ALL,              │
+│    seccomp RuntimeDefault                                                      │
+│  - Resources: 10m/128Mi requests → 500m/512Mi limits, GOMEMLIMIT=410MiB        │
+│  - Replicas: 1, leader election lease ai-gateway-lock                          │
+│  - Listeners:                                                                  │
+│      8081/TCP HTTP  /healthz, /readyz   Auth: None (kubelet probes)            │
+│      8443/TCP HTTPS /metrics            Auth: Bearer token → TokenReview + SAR │
+│  - NetworkPolicy: NONE for the operator pod in the RHOAI overlay               │
+│        ▲                                                                       │
+│        │ Port: 8443/TCP (Service ai-gateway-metrics-service, ClusterIP)        │
+│        │ Protocol: HTTPS                                                       │
+│        │ Encryption: TLS per cluster APIServer TLS profile                     │
+│        │   (Intermediate fallback, TLS 1.2+ by default, RC4 excluded,          │
+│        │    TLS 1.0/1.1 accepted if cluster profile = Old, HTTP/2 ALPN)        │
+│        │   Cert: ai-gateway-operator-metrics-tls (service-ca, auto-rotated)    │
+│        │ Auth: Bearer token; caller needs get on non-resource URL /metrics     │
+│        │                                                                       │
+│  [Prometheus (platform monitoring)]                                            │
+│                                                                                │
+│  Managed sub-components deployed here by the operator:                         │
+│  [maas-controller]                                                             │
+│     - 8443/TCP HTTPS metrics (maas-controller-metrics, service-ca)             │
+│     - 9443/TCP HTTPS webhook (maas-controller-webhook-service:443)             │
+│  [ai-gateway-controller]                                                       │
+│     - 8443/TCP HTTPS metrics (service-ca), 8081/TCP health                     │
+│  [llm-d-batch-gateway-operator]                                                │
+│     - 8443/TCP HTTPS metrics (service-ca), 8081/TCP health                     │
+│     (sub-component metrics auth: Unknown)                                      │
+├────────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: redhat-ai-gateway-infra (created by operator)                      │
+│                                                                                │
+│  [Secret maas-db-config] (Opaque, MaaS DB connection)                          │
+│  - Not read by ai-gateway-operator                                             │
+│  - maas-controller granted get via Role maas-controller-secret-migrate         │
+│  - Namespace and Secret retained when MaaS is removed                          │
+├────────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: redhat-ai-grid (created by operator when aiGrid: Managed)          │
+│                                                                                │
+│  [grid-operator] (Praxis AI Grid, Rust)                                        │
+│  - Image: RELATED_IMAGE_ODH_PRAXIS_AI_GRID_OPERATOR_IMAGE                      │
+│    (fallback ghcr.io/praxis-proxy/grid-operator:v0.3.2 - non-Red Hat registry) │
+│  - 9090/TCP HTTPS metrics (ClusterIP, service-ca grid-operator-metrics-tls)    │
+│         │                                                                      │
+│         │ Service: grid-operator-signals  LoadBalancer (internal LB annot.)    │
+│         │   Port: 9091/TCP  Protocol: TCP  Encryption: Unknown  Auth: Unknown  │
+│         │ Service: grid-operator-swim     LoadBalancer (internal LB annot.)    │
+│         │   Port: 7946/UDP  Protocol: UDP (SWIM gossip)                        │
+│         │   Encryption: Unknown  Auth: Unknown                                 │
+│         ▼                                                                      │
+├────────────────────────────────────────────────────────────────────────────────┤
+│  CLOUD-INTERNAL NETWORK (outside cluster, AWS/GCP/Azure internal LB)           │
+│                                                                                │
+│  [Remote AI Grid sites / peers]                                                │
+│  - Peer trust, enrollment and signal transport NOT configured by the operator  │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+Ingress: none created by ai-gateway-operator (no Routes / HTTPRoutes / Gateways).
+Egress:
+- Kubernetes API server, 6443/TCP, HTTPS, TLS 1.2+, SA token (ai-gateway-operator)
+
+RBAC Summary:
+- ClusterRole: ai-gateway-manager-role (bound to redhat-ods-applications/ai-gateway-operator
+  via ClusterRoleBinding ai-gateway-manager-rolebinding)
+  - ~77 rules: union of all sub-component permissions (RBAC escalation prevention)
+  - Cluster-wide: secrets create/delete/get/list/patch/watch
+  - Cluster-wide: roles, rolebindings, clusterroles, clusterrolebindings create/.../update
+  - namespaces create/get/list/patch/update/watch
+  - tokenreviews, subjectaccessreviews create
+  - CRDs create/get/list/watch; delete/patch/update narrowed by resourceNames
+    (grid CRDs: get/patch/update only, never deleted)
+  - validatingwebhookconfigurations delete/get/patch/update only on
+    maas-validating-webhook-configuration
+  - securitycontextconstraints use only on nonroot-v2
+  - serviceaccounts/token create only on grid-operator-metrics-scraper
+  - apps deployments/statefulsets, services, configmaps, serviceaccounts: full
+  - components.platform.opendatahub.io aigateways (+status, finalizers): full
+  - Kuadrant, Istio, Gateway API, MaaS, llm-d, grid.praxis.fast, OpenTelemetry,
+    Perses, Loki, Prometheus APIs (held on behalf of sub-components)
+  - Read-only: config.openshift.io apiservers/authentications, dscinitializations,
+    routes, llminferenceservices, nemoguardrails, authorinos
+- ClusterRole: ai-gateway-tls-profile-role - config.openshift.io apiservers,
+  authentications: get, list, watch (binding ai-gateway-tls-profile-rolebinding)
+- ClusterRole: ai-gateway-metrics-auth-role - tokenreviews, subjectaccessreviews: create
+  (binding ai-gateway-metrics-auth-rolebinding)
+- ClusterRole: ai-gateway-metrics-reader - non-resource /metrics: get
+- ClusterRoles: ai-gateway-components-aigateway-{admin,editor,viewer}-role
+- Role: ai-gateway-leader-election-role (redhat-ods-applications) - configmaps, leases
+  full; events create, patch
+- Role: maas-controller-secret-migrate (redhat-ai-gateway-infra, created in code) -
+  secrets create; get on maas-db-config; bound to redhat-ods-applications/maas-controller
+
+Admission Webhooks (deployed, not served, by this operator):
+- maas-validating-webhook-configuration → maas-controller-webhook-service:443 (→9443)
+  - AITenant, MaaSSubscription, MaaSModelRef (CREATE/UPDATE);
+    MaaSAuthPolicy, ExternalModel (CREATE)
+  - failurePolicy: Fail (blocks these CRs when maas-controller is unavailable)
+
+Service Mesh Configuration:
+- None. ai-gateway-operator is not mesh-enrolled; it holds Istio/Kuadrant permissions only
+  to apply vendored sub-component RBAC.
+
+Secrets:
+- ai-gateway-operator-metrics-tls (kubernetes.io/tls) - metrics serving cert, service-ca,
+  auto-rotated, reloaded by controller-runtime cert watcher (mounted optional: true)
+- maas-db-config (Opaque) - MaaS DB connection, provisioned by MaaS/admin, not read by
+  the operator
+- *-metrics-tls / maas-controller-webhook-cert (kubernetes.io/tls) - sub-component certs,
+  service-ca (OpenShift) or cert-manager ClusterIssuer rhai-ca-issuer (XKS overlay)
+
+FIPS:
+- CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, dynamic linking, UBI 10 OpenSSL
+- No InsecureSkipVerify in Go source (dev-only config/prometheus/monitor.yaml sets it,
+  not part of the RHOAI overlay)
+
+Key Risks:
+- Operator SA is effectively a privileged cluster principal (cluster-wide secrets + RBAC write)
+- Informer cache includes AllNamespaces: watches are cluster-wide
+- Grid LoadBalancers (9091/TCP, 7946/UDP) reachable from cloud-internal network with
+  unknown encryption/auth
+- Grid fallback image from ghcr.io (non-Red Hat registry)
+- No NetworkPolicy for the operator pod in the RHOAI overlay
+- Vendored manifests come from ODH refs even on the RHOAI branch

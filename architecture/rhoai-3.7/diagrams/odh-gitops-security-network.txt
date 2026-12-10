@@ -1,0 +1,283 @@
+odh-gitops - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/odh-gitops.md
+Repo:   red-hat-data-services/odh-gitops @ rhoai-3.7 (6c5c83b)
+
+Scope: odh-gitops is a GitOps configuration repo (Kustomize + Helm). It ships no
+binary. On OpenShift, operator RBAC comes from OLM bundles (CSVs), not this repo.
+On xKS (AKS/EKS/CoreWeave), this repo IS the deployment manifest for the RHAI
+operator, its RBAC, webhook Service and TLS bootstrapping. Part A covers install
+time, Part B covers xKS runtime and Part C covers the optional OpenShift AI Grid runtime.
+
+=============================================================================
+PART A - INSTALL-TIME CONTROL PLANE (both platforms)
+=============================================================================
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  DELIVERY (Cluster-admin)                                               │
+│                                                                         │
+│  [ArgoCD / OpenShift GitOps]  [helm install]  [kubectl apply -k]        │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS                                               │
+│         │ Auth: Cluster-admin token                                     │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                               │
+│                                                                         │
+│  [Kubernetes API Server]                                                │
+│   OpenShift: Subscription/OperatorGroup → OLM → CSVs (bundle RBAC)      │
+│         │ Port: in-cluster   Protocol: gRPC   Auth: none (OLM catalog)  │
+│         ▼                                                               │
+│  [OLM CatalogSources: redhat-operators / certified / community]         │
+│                                                                         │
+│   Sequencing: ArgoCD sync waves (Authorino patch w10, grid-model-client │
+│   w-2, Praxis grid serving w2), crdExists lookup, re-sync,              │
+│   SkipDryRunOnMissingResource=true.                                     │
+│                                                                         │
+│   xKS: Helm renders CRDs, RBAC, Deployments directly. Hook Jobs         │
+│   (ose-cli-rhel9, SA rhai-post-install-hook):                           │
+│     pre-install     → MaaS namespace + bootstrap pull secret            │
+│     post-install w1 → Kserve / AIGateway CR, *KubernetesEngine CR       │
+│     post-install w2 → wait rhai-ca + GatewayClass istio → inference GW  │
+│     post-install w3 → MaaS Gateway                                      │
+│     pre-upgrade     → cert-manager ownership migration                  │
+│     pre-delete      → CR removal                                        │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS               │
+│         │ Auth: rhai-post-install-hook SA token                         │
+└─────────────────────────────────────────────────────────────────────────┘
+
+=============================================================================
+PART B - xKS RUNTIME (rhai-on-xks-chart)
+=============================================================================
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [External Client]                                                      │
+│         │                                                               │
+│         │ Port: 443/TCP              │ Port: 80/TCP   (!) RISK          │
+│         │ Protocol: HTTPS            │ Protocol: HTTP                   │
+│         │ Encryption: TLS 1.2+       │ Encryption: NONE                 │
+│         │   (Terminate)              │ Auth: none at listener           │
+│         │ Auth: per HTTPRoute /      │ No HTTP→HTTPS redirect defined   │
+│         │   Kuadrant                 │                                  │
+│         ▼                            ▼                                  │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Cloud LoadBalancer, GatewayClass istio / Sail OSSM 3)         │
+│                                                                         │
+│  [inference-gateway]                                                    │
+│   - Listeners: 80/TCP HTTP, 443/TCP HTTPS                               │
+│   - Cert: inference-gateway-cert-secret (cert-manager, rhai-ca-issuer)  │
+│   - allowedRoutes.namespaces: Selector/Same (required)                  │
+│  [maas-default-gateway]                                                 │
+│   - Listeners: 80/TCP HTTP, 443/TCP HTTPS; Kuadrant / Authorino         │
+│  [rh-ai-gateway] (optional, GatewayConfig, xks-gateway.enabled)         │
+│   - 443/TCP HTTPS, TLS SelfSigned/Provided, OIDC (cookie 24h/refresh 1h)│
+│         │                                                               │
+│         │ Port: service port                                            │
+│         │ Protocol: HTTP/HTTPS                                          │
+│         │ Encryption / Auth: per component                              │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL                                                       │
+│                                                                         │
+│  [KServe predictor]  (route-attached namespace)                         │
+│                                                                         │
+│  [rhai-operator]                                                        │
+│   - Namespace: redhat-ods-operator                                      │
+│   - ServiceAccount: rhai-operator-controller-manager                    │
+│   - Image: quay.io/opendatahub/opendatahub-operator:latest (default,    │
+│     imagePullPolicy Always; Konflux rewrites at chart build)            │
+│   - Env: ODH_PLATFORM_TYPE=XKS; DSC/DSCI disabled; KServe+AIGateway on  │
+│   - 9443/TCP webhook  ← svc rhai-operator-webhook-service 443/TCP       │
+│       HTTPS, TLS cert rhai-operator-controller-webhook-cert             │
+│       (cert-manager, CA injected via inject-ca-from), caller API server │
+│       Path: POST /convert (Platform CRD conversion)                     │
+│   - 8080/TCP metrics  ← svc ...-controller-manager-metrics-service      │
+│       HTTP, NO encryption, NO auth (--metrics-secure=false)  (!) RISK   │
+│   - 8081/TCP /healthz /readyz  HTTP, no auth                            │
+│         │                                                               │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS               │
+│         │ Auth: ServiceAccount token                                    │
+│         ▼                                                               │
+│  [Kubernetes API]                                                       │
+│         ▲                                                               │
+│         │ 443/TCP HTTPS TLS, SA token                                   │
+│  [{aws|azure|coreweave}-cloud-manager-operator]  (exactly one enabled)  │
+│   - Namespace: rhai-cloudmanager-system                                 │
+│   - ServiceAccount: {provider}-cloud-manager-operator                   │
+│   - Entrypoint: /cloudmanager <provider>                                │
+│   - 8080/TCP metrics bound 0.0.0.0, HTTP, auth unknown       (!) RISK   │
+│   - 8081/TCP health                                                     │
+│   - Installs Gateway API v1.4, Sail, LWS, RHCL; creates rhai-ca,        │
+│     rhai-ca-issuer, operator webhook cert                               │
+│                                                                         │
+│  [cert-manager namespace]  rhai-ca (kubernetes.io/tls), rhai-ca-issuer  │
+│  No NetworkPolicy protects operator metrics / webhook.                  │
+│         │                                                               │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS               │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                      │
+│                                                                         │
+│  [registry.redhat.io / quay.io / ghcr.io]                               │
+│   - 443/TCP HTTPS TLS, Auth: rhai-pull-secret (all chart namespaces)    │
+│  [OIDC issuer]  (xKS auth gateway)                                      │
+│   - 443/TCP HTTPS TLS (verifyProviderCertificate: true)                 │
+│   - Auth: OIDC client secret                                            │
+└─────────────────────────────────────────────────────────────────────────┘
+
+=============================================================================
+PART C - OPENSHIFT RUNTIME + AI GRID (rhai-on-openshift-chart,
+         aigateway.aiGrid=Managed)
+=============================================================================
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  INGRESS (OpenShift)                                                    │
+│                                                                         │
+│  [openshift-ai-inference Gateway]  (openshift-ingress)                  │
+│   - GatewayClass openshift-ai-inference,                                │
+│     controller openshift.io/gateway-controller/v1                       │
+│   - 443/TCP HTTPS, TLS Terminate; auth Kuadrant AuthPolicy / Authorino  │
+│  [maas-default-gateway]  (maas-gateway-class) 443/TCP TLS Terminate     │
+│  [maas-gateway-route] (optional) Route 443/TCP reencrypt,               │
+│     insecureEdgeTerminationPolicy: Redirect                             │
+│  [Authorino]  clusterWide: true; listener TLS optional (stage 2,        │
+│     authorino-server-cert via service-ca)                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  AI GRID - INGRESS SITE                                                 │
+│                                                                         │
+│  [MaaS]                                                                 │
+│         │ Port: 443/TCP → 8443/TCP                                      │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (service-ca grid-gateway-listener-tls)        │
+│         │ Auth: none (auth.mode: none); NetworkPolicy restricts to      │
+│         │       ingress policy-group                                    │
+│         ▼                                                               │
+│  [grid-gateway]  (consumer, ClusterIP 443 → 8443)                       │
+│   - Image: ghcr.io/praxis-proxy/grid-gateway:v0.3.2@sha256 (upstream,   │
+│     not Red Hat built); FIPS opt-in (fips.required: false)              │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: mTLS (grid site identity, grid-site-identity)     │
+│         │ Auth: SPIFFE peer trust                                       │
+│         ▼                                                               │
+╞═════════════════════════ CROSS-CLUSTER TRUST BOUNDARY ══════════════════╡
+│  AI GRID - INFERENCE (PROVIDER) SITE                                    │
+│                                                                         │
+│  [OpenShift Route - passthrough, 443/TCP]                               │
+│         ▼                                                               │
+│  [grid-provider-gateway]                                                │
+│   - mTLS peer trust (SPIFFE IDs or pinned digests)                      │
+│   - Path allow-list: /v1/chat/completions, /v1/completions, /v1/models, │
+│     /v1/embeddings, /v1/messages, /v1/responses, /v1/conversations      │
+│         │                                                               │
+│         │ Port: 443/TCP                                                 │
+│         │ Protocol: HTTPS                                               │
+│         │ Encryption: TLS (service-ca trust)                            │
+│         │ Auth: Bearer grid-model-client-token (long-lived SA token)    │
+│         ▼                                                               │
+│  [openshift-ai-inference Gateway] → local models                        │
+│                                                                         │
+│  [Praxis metrics]  9443/TCP HTTPS TLS (service-ca), SA token            │
+│     (TokenReview/SAR) ← Prometheus (redhat-ods-monitoring / UWM)        │
+│                                                                         │
+│  [grid-enrollment]  Route passthrough 443/TCP (rate-limited)            │
+│   - Grid CA ECDSA P-256 (bootstrap Job or cert-manager)                 │
+│   - CSR signer grid.praxis.fast/site + ValidatingAdmissionPolicy        │
+│         │ Port: 5432/TCP  Protocol: PostgreSQL                          │
+│         │ Encryption: TLS sslmode=verify-full  Auth: password secret    │
+│         ▼                                                               │
+│  [PostgreSQL 16 (quay.io/sclorg/postgresql-16-c9s)]                     │
+│                                                                         │
+│  [ai-grid-o11y-spoke] ScrapeConfig → data-science-collector             │
+│     8890/TCP HTTP, NO encryption                             (!) NOTE   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                      │
+│                                                                         │
+│  [Red Hat ACM hub]  443/TCP HTTPS TLS - ManagedCluster enrollment,      │
+│     Policy / Placement, metrics + log federation                        │
+│  [Remote grid sites]  443/TCP HTTPS mTLS - grid site certificate        │
+│  [OTLP collector] (optional)  gRPC/HTTP configurable, auth unknown      │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (shipped by this repo; xKS only - OpenShift RBAC comes from CSVs):
+- ClusterRole: rhai-operator-role  (~95 rules, effectively cluster-admin)
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles,
+    rolebindings → *                                         (!) RISK
+  - * (any group): deployments, services, statefulsets
+    → create, delete, get, list, patch, update, watch
+  - core: configmaps, secrets, serviceaccounts, services, namespaces, pods,
+    PVCs, PVs, events → create, delete, get, list, patch, update, watch
+  - core: pods/exec → create
+  - core: nodes → get, list, patch, update, watch
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations,
+    validatingadmissionpolicies(+bindings) → full CRUD
+  - apiextensions.k8s.io: customresourcedefinitions → create, delete, get, list, ...
+  - plus ODH, gateway, Istio, Kuadrant, cert-manager, monitoring groups
+  Bound by: rhai-operator-rolebinding (ClusterRoleBinding)
+    → redhat-ods-operator/rhai-operator-controller-manager
+- ClusterRole: rhai-operator-metrics-reader → nonResourceURL /metrics: get
+- ClusterRole: rhai-{aws,azure,coreweave}-cloud-manager-role
+  - core: configmaps, namespaces, secrets, serviceaccounts, services → CRUD
+  - admissionregistration.k8s.io: webhook configurations → get, list, patch, watch
+  - apiextensions.k8s.io: CRDs → create, get, list, patch, update, watch
+  - apps/deployments, cert-manager.io/certificates+clusterissuers,
+    coordination.k8s.io/leases → CRUD
+  Bound by: rhai-{provider}-cloud-manager-rolebinding
+    → rhai-cloudmanager-system/{provider}-cloud-manager-operator
+  Plus: {provider}-cloud-manager-leader-election-role (Role, rhai-cloudmanager-system)
+- ClusterRole: rhai-post-install-hook
+  - component CR groups, infrastructure.opendatahub.io (*kubernetesengines),
+    gateway.networking.k8s.io (gateways, gatewayclasses) → get, create, patch, update
+  - apiextensions.k8s.io CRDs → get, list, watch
+  Bound by: ClusterRoleBinding + Roles → <release-ns>/rhai-post-install-hook
+- Pre-delete hook ClusterRole: component / KE CRs → delete, get, list
+- praxis-gateway Role/RoleBinding (AI Grid ns): ConfigMap/overlay read,
+  mount reconciliation → gateway / overlay-sync SA
+- Vendored operator ClusterRoles (cert-manager, LWS, Sail, Kuadrant,
+  Authorino, Limitador, DNS): per bundle
+
+Service Mesh / Gateway Configuration:
+- xKS: Sail operator (OSSM 3) Istio CR; GatewayClass "istio"; Gateway API v1.4 CRDs
+- OpenShift: GatewayClass openshift-ai-inference (OCP gateway controller),
+  maas-gateway-class
+- Auth at gateways: Kuadrant AuthPolicy / Authorino (policies defined by
+  operator/components, not this repo)
+- No PeerAuthentication / mTLS mesh policy defined in this repo
+- NetworkPolicies: Praxis gateways and AI Grid spoke only; none for operator
+  metrics/webhook
+
+Secrets:
+- rhai-pull-secret (kubernetes.io/dockerconfigjson) - registry auth in every
+  chart namespace, Helm --set-file, no rotation
+- rhai-maas-ns-pull-secret (dockerconfigjson) - pre-install hook bootstrap, hook-deleted
+- rhai-operator-controller-webhook-cert (kubernetes.io/tls) - webhook serving
+  cert, cloud manager → cert-manager, auto-rotate
+- rhai-ca (kubernetes.io/tls, ns cert-manager) - internal RHAI CA, cert-manager managed
+- inference-gateway-cert-secret (kubernetes.io/tls) - inference GW listener,
+  cert-manager Certificate (hook), auto-rotate
+- MaaS gateway certs / CA bundles (kubernetes.io/tls) - cert-manager (hook), auto-rotate
+- oidc-client-secret (Opaque, rh-ai-gateway) - Helm values (dev/test only;
+  persists in Helm release Secret) or BYO clientSecretRef       (!) RISK
+- authorino-server-cert (kubernetes.io/tls) - service-ca, auto-rotate
+- grid-model-client-token (service-account-token) - long-lived, no rotation
+- grid-gateway-listener-tls / *-metrics-tls (kubernetes.io/tls) - service-ca, auto-rotate
+- grid-site-identity / grid-ca / grid-ca-key / grid-ca-bundle - ECDSA P-256;
+  site certs rotate, CA manual
+- grid-admin-token (Opaque) - enrollment admin tokens, no rotation
+- <grid-enrollment>-db / grid-db-serving-tls - Postgres creds / TLS, bootstrap Job
+
+Key Risks (from source analysis):
+1. xKS inference and MaaS Gateways always expose plaintext HTTP :80 on a cloud
+   LoadBalancer next to HTTPS :443; no redirect HTTPRoute in repo.
+2. rhai-operator metrics served on 0.0.0.0:8080 with --metrics-secure=false;
+   cloud manager metrics also on 0.0.0.0:8080; no NetworkPolicy.
+3. rhai-operator-role grants * on RBAC objects, pods/exec, secrets, CRDs and
+   webhook configs cluster-wide (cluster-admin equivalent).
+4. xKS operator image defaults to :latest with pullPolicy Always in source.
+5. OIDC client secret can be rendered from values into Helm release data.
+6. AI Grid path uses upstream non-Red Hat images; Praxis FIPS mode opt-in.
+7. Hook CLI images use v4.20 tag with different digests across charts.

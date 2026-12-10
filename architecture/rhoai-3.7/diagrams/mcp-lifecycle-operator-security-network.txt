@@ -1,0 +1,138 @@
+MCP Lifecycle Operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/mcp-lifecycle-operator.md (branch rhoai-3.7, commit db80589)
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [User / GitOps]                         [External MCP Client]          │
+│         │                                         │                     │
+│         │ Port: 6443/TCP                          │ Port: Gateway       │
+│         │ Protocol: HTTPS                         │   listener port     │
+│         │ Encryption: TLS 1.2+                    │ Protocol: HTTP/HTTPS│
+│         │ Auth: User bearer token + RBAC          │ Encryption: per     │
+│         │   (aggregated admin/edit/view)          │   Gateway listener  │
+│         ▼                                         │ Auth: per gateway   │
+│                                                   │   policy (NOT       │
+│                                                   │   enforced by op)   │
+│                                                   ▼                     │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE                    │  INGRESS (Shared Gateway)           │
+│                                   │                                     │
+│  [kube-apiserver 6443/TCP]        │  [Gateway API Gateway] or           │
+│   - Validating webhook            │  [Kuadrant MCP Gateway]             │
+│     vmcpserver.mcp.x-k8s.io       │   - HTTPRoute (dynamic, per         │
+│     failurePolicy: Fail           │     MCPGatewayBinding)              │
+│     matchPolicy: Equivalent       │   - Gateway from tenant ConfigMap   │
+│   - CRD conversion /convert       │   - Allowlists EMPTY by default     │
+│         │                         │         │                           │
+│         │ Port: 443→9443/TCP      │         │ Port: spec.config.port    │
+│         │ Protocol: HTTPS         │         │ Protocol: HTTP/HTTPS      │
+│         │ Encryption: TLS         │         │ (backendRef → Service)    │
+│         │  (cert-manager          │         │                           │
+│         │   self-signed, HTTP/2   │         │                           │
+│         │   disabled)             │         │                           │
+│         │ Auth: CA bundle inject; │         │                           │
+│         │  no client cert         │         │                           │
+│         ▼                         │         ▼                           │
+├─────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: mcp-lifecycle-operator-system                      │
+│                                                                         │
+│  [mcp-lifecycle-operator-controller-manager]                            │
+│  - ServiceAccount: mcp-lifecycle-operator-controller-manager            │
+│  - Image: quay.io/rhoai/odh-mcp-lifecycle-operator-rhel10 (UBI 10)      │
+│  - Non-root UID 65532, strictfipsruntime, CGO dynamic linking           │
+│  - Listeners:                                                           │
+│      9443/TCP HTTPS  webhook + /convert  (Service 443→9443)             │
+│      8443/TCP HTTPS  /metrics  TokenReview + SubjectAccessReview        │
+│      8081/TCP HTTP   /healthz /readyz  (no auth, kubelet probes)        │
+│  - Operator NetworkPolicy (ODH overlay):                                │
+│      ingress 8081, 9443 from any source                                 │
+│      ingress 8443 from openshift-monitoring /                           │
+│        openshift-user-workload-monitoring only                          │
+│      egress allow-all (STOPGAP)                                         │
+│         ▲                         │                    │                │
+│         │ 8443/TCP HTTPS          │ 6443/TCP HTTPS     │ MCP initialize │
+│         │ TLS (self-signed)       │ TLS 1.2+           │ spec.config.   │
+│         │ Bearer token            │ SA token           │   port/TCP     │
+│         │                         ▼                    │ HTTP or HTTPS  │
+│  [Prometheus - openshift-monitoring]  [kube-apiserver] │ TLS 1.2 floor  │
+│                                                        │  (opt-in),     │
+│                                                        │  custom CA or  │
+│                                                        │  insecureSkip- │
+│                                                        │  Verify        │
+│                                                        │ Auth: NONE     │
+│                                                        │ (401/403 →     │
+│                                                        │  AuthSkipped)  │
+│                                                        ▼                │
+├─────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (per MCPServer)                                       │
+│                                                                         │
+│  [MCP Server Service]  ClusterIP, spec.config.port/TCP, path /mcp       │
+│  [MCP Server Pod]      Deployment (managed) or BYO workload             │
+│   - ServiceAccount: namespace default unless                            │
+│     spec.runtime.security.serviceAccountName                            │
+│   - Default securityContext: restricted; default resources              │
+│     50m/64Mi requests, 500m/256Mi limits                                │
+│   - NetworkPolicy: posture "open" by default (port reachable from       │
+│     all pods in all namespaces); "restricted" opt-in                    │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: mcp-lifecycle-operator-manager-role
+  (ClusterRoleBinding → SA mcp-lifecycle-operator-controller-manager)
+  - "" configmaps, namespaces, pods, secrets: get, list, watch
+  - "" services: create, delete, get, list, update, watch
+  - events.k8s.io events: create, patch
+  - apiextensions.k8s.io customresourcedefinitions: get, list, watch
+  - apps daemonsets, statefulsets: get, list, watch
+  - apps deployments: create, get, list, update, watch
+  - gateway.networking.k8s.io gateways: get, list, watch
+  - gateway.networking.k8s.io httproutes: create, delete, get, list, update, watch
+  - mcp.kuadrant.io mcpgatewayextensions: get, list, watch
+  - mcp.kuadrant.io mcpserverregistrations: create, delete, get, list, update, watch
+  - mcp.x-k8s.io mcpgatewaybindings: create, delete, get, list, patch, update, watch
+  - mcp.x-k8s.io mcpservers: get, list, patch, update, watch
+  - mcp.x-k8s.io */status: get, patch, update;  */finalizers: update
+  - networking.k8s.io networkpolicies: create, get, list, update, watch
+- ClusterRole: mcp-lifecycle-operator-metrics-auth-role
+  - tokenreviews, subjectaccessreviews: create
+- ClusterRole: mcp-lifecycle-operator-metrics-reader
+  - nonResourceURL /metrics: get
+- Role: mcp-lifecycle-operator-leader-election-role (mcp-lifecycle-operator-system)
+  - configmaps, leases: create, delete, get, list, patch, update, watch
+  - events: create, patch
+- Aggregated user roles: mcpserver-admin-role (aggregate-to-admin),
+  mcpserver-editor-role (aggregate-to-edit), mcpserver-viewer-role (aggregate-to-view)
+
+Admission / Policy:
+- Validating webhook vmcpserver.mcp.x-k8s.io (CREATE, UPDATE), failurePolicy Fail
+  - Enabled via --enable-webhook (set in config/default and ODH overlay)
+  - Default: privileged securityContext guardrail ON
+  - Image allowlist, digest pinning, required labels, max storage mounts: UNSET by default
+- Conversion webhook /convert always registered (v1 storage, v1beta1 served,
+  v1alpha1 defined but not served)
+
+Secrets:
+- mcplo-webhook-server-cert (kubernetes.io/tls) - webhook TLS, cert-manager self-signed,
+  auto-renewed, hot-reloaded by controller-runtime cert watcher
+- mcplo-metrics-server-cert (kubernetes.io/tls) - metrics TLS, cert-manager self-signed,
+  auto-renewed
+- spec.transport.tls.caBundleSecret (Opaque, user, key ca.crt) - CA trusted for operand
+  handshake; SHA-256 change detection forces re-verification
+- spec.config Secret refs (Opaque, user) - mounted into MCP server pods; hashed into
+  mcp.x-k8s.io/config-hash annotation to trigger rollouts
+
+TLS / FIPS:
+- Build: GOEXPERIMENT=strictfipsruntime, CGO_ENABLED=1, -tags=strictfipsruntime
+- Runtime: UBI 10 ubi-minimal:10.2 (OpenSSL), digest-pinned
+- Servers: Go crypto/tls defaults, HTTP/2 disabled; optional TLS_MIN_VERSION /
+  TLS_CIPHER_SUITES / TLS_GROUPS (parser accepts TLS 1.0/1.1 and insecure suites)
+- Operand client: TLS 1.2 floor; insecureSkipVerify opt-in emits Warning event
+
+Security Risks / Defaults to Review:
+1. Operand NetworkPolicy default posture "open" (startup WARNING)
+2. Gateway / extension namespace allowlists empty: tenant can target any Gateway
+3. Operator SA has cluster-wide get/list/watch on secrets
+4. Verified=True with reason AuthSkipped on 401/403 (no protocol proof)
+5. Operator pod has allow-all egress in ODH overlay (STOPGAP)
+6. Port 9443 open to any source (apiserver is not pod-selectable)

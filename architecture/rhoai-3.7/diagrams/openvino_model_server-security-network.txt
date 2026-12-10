@@ -1,0 +1,156 @@
+OpenVINO Model Server (OVMS) - Security Network Diagram
+RHOAI 3.7 | branch rhoai-3.7 @ 32a7338 | OVMS 2026.4.0 (openvino_model_server-2026.4.0-3.el9ai RPM)
+Image: quay.io/rhoai/odh-openvino-model-server-rhel9 (Konflux, hermetic, x86_64 only)
+Source: architecture/rhoai-3.7/openvino_model_server.md
+
+Port note: The platform `kserve-ovms` template is owned by odh-model-controller.
+The REST port is 8888/TCP. The gRPC port is 8001 in the reference ServingRuntime,
+and overlay 0014 records 8033 for the platform template. The Dockerfile EXPOSEs
+8000/9000. The reference ServingRuntime does not declare the gRPC port in `ports`
+(overlay 0023).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [External Client]                                                           │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (platform-terminated)                              │
+│         │ Auth: Platform-dependent (optional token auth at ingress)          │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform-owned, not defined in this repo)                          │
+│                                                                              │
+│  [odh-model-controller Route / KServe Gateway]                               │
+│  - Port: 443/TCP (external) → 80/TCP Service → 8888/TCP pod                  │
+│  - TLS termination: platform                                                 │
+│  - AuthN/AuthZ: platform (optional)                                          │
+│         │                                                                    │
+│         │ Port: 80/TCP → 8888/TCP (targetPort "rest")                        │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: None (unless a service mesh is present)                │
+│         │ Auth: None at OVMS (optional Bearer API key on /v3 only)           │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - user InferenceService namespace                          │
+│                                                                              │
+│  [Service: <isvc>-predictor]  ClusterIP 80/TCP → 8888                        │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [OVMS Predictor Pod]                                                        │
+│  - Namespace: {user-namespace}                                               │
+│  - Image: quay.io/rhoai/odh-openvino-model-server-rhel9 (by digest)          │
+│  - Entrypoint: /ovms/bin/ovms                                                │
+│  - User: ovms UID/GID 5000 (non-root); groups 39/44 (video, /dev/dri)        │
+│  - ServiceAccount: KServe/namespace default (OVMS makes NO K8s API calls)    │
+│                                                                              │
+│    REST listener  0.0.0.0:8888/TCP  HTTP (Drogon), NO TLS                    │
+│      /v2/health/*, /v2, /v2/models/*        → no auth                        │
+│      /v2/models/{m}/infer                   → no auth                        │
+│      /v1/models/*:predict|classify|regress  → no auth                        │
+│      /v1/config                             → no auth                        │
+│      /v1/config/reload (POST, admin)        → NO AUTH                        │
+│      /v3/chat/completions, completions, responses, embeddings, rerank,      │
+│        images/*, audio/*                    → optional static Bearer key     │
+│      /v3/models                             → no auth                        │
+│      /metrics (--metrics_enable)            → no auth                        │
+│      CORS: origins/methods/headers default "*", allow_credentials=false      │
+│                                                                              │
+│    gRPC listener  0.0.0.0:8001/TCP  HTTP/2, InsecureServerCredentials        │
+│      inference.GRPCInferenceService (KServe v2, incl. ModelStreamInfer)      │
+│      tensorflow.serving.PredictionService / ModelService                     │
+│      Auth: NONE   Max message: 1 GiB                                         │
+│                                                                              │
+│    [storage-initializer init container] ──writes──▶ /mnt/models              │
+│         │  Port 443/TCP HTTPS TLS, auth: data connection secret              │
+│         │  (to S3 / PVC / OCI / URI)                                         │
+│                                                                              │
+│  Other in-cluster callers:                                                   │
+│  [In-cluster clients] ─ gRPC 8001/TCP plaintext, no auth ─▶ OVMS             │
+│  [In-cluster clients] ─ HTTP 8888/TCP direct (bypasses ingress auth) ─▶ OVMS │
+│  [Prometheus / UWM]   ─ HTTP 8888/TCP /metrics, no auth ─▶ OVMS              │
+│  [Kubelet]            ─ HTTP 8888/TCP /v2/health/ready (startupProbe) ─▶ OVMS│
+│         │                                                                    │
+│         │ Egress (from OVMS process)                                         │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Egress)                                                  │
+│                                                                              │
+│  [AWS S3 / S3-compatible]   (direct s3:// repository)                        │
+│  - Port: 443/TCP HTTPS, TLS (AWS default)                                    │
+│  - !! Custom port, plain HTTP when S3_ENDPOINT or s3://host:port/ is used    │
+│    (src/filesystem/s3filesystem.cpp:127,135)                                 │
+│  - Auth: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN       │
+│                                                                              │
+│  [Google Cloud Storage]     443/TCP HTTPS TLS                                │
+│  - Auth: GOOGLE_APPLICATION_CREDENTIALS                                      │
+│                                                                              │
+│  [Azure Blob Storage]       443/TCP HTTPS TLS                                │
+│  - Auth: AZURE_STORAGE_CONNECTION_STRING                                     │
+│                                                                              │
+│  [Hugging Face Hub]         443/TCP HTTPS TLS (native CA, CURLUSESSL_ALL)    │
+│  - Auth: HF_TOKEN Bearer   (--pull / --source_model)                         │
+│                                                                              │
+│  [External media URLs]      443/TCP HTTPS TLS, no auth                       │
+│  - Restricted by --allowed_media_domains (LLM/VLM image/audio inputs)        │
+│                                                                              │
+│  [HTTP(S) proxy]            configurable; HTTP_PROXY / HTTPS_PROXY honored   │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRoles: none
+- Roles / RoleBindings: none
+- OVMS does not talk to the Kubernetes API. KServe (controller) owns the
+  predictor Deployment/Service lifecycle under its own RBAC.
+
+Service Mesh Configuration:
+- None defined in this repository.
+- No PeerAuthentication / AuthorizationPolicy / NetworkPolicy shipped.
+- Isolation relies on the platform (Gateway/Route auth, NetworkPolicy, optional mesh).
+
+Authentication & Authorization:
+- /v3/* (except /v3/models): static Bearer token, `Authorization: Bearer <API_KEY>`
+  Enforcement: OVMS HttpRestApiHandler::isAuthorized (processV3 only)
+  Active only when --api_key_file or the API_KEY env var is set. Otherwise
+  disabled, and OVMS logs that at startup.
+- /v1/*, /v2/*, /metrics, /v3/models: no auth
+- gRPC (all services): no auth (InsecureServerCredentials)
+- Single shared key per server. No per-user identity.
+
+Secrets (env vars / mounted files - no Kubernetes Secret objects defined here):
+- API_KEY / --api_key_file          - Static Bearer key for /v3. User/deployer. Read once at startup. No rotation.
+- AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
+                                    - S3 model repository. User data connection / KServe. No rotation.
+- GOOGLE_APPLICATION_CREDENTIALS    - GCS model repository (file path). User. No rotation.
+- AZURE_STORAGE_CONNECTION_STRING   - Azure Blob model repository. User. No rotation.
+- HF_TOKEN                          - Hugging Face model pull. User. No rotation.
+- OPENAI_API_KEY, GITHUB_TOKEN      - Demo / tooling only. Not used at runtime.
+
+TLS / Crypto:
+- Server-side TLS: NONE (gRPC insecure creds, REST plain HTTP)
+- Client-side TLS: libcurl (native CA store, TLS required for HF), AWS/GCS/Azure SDK defaults
+- Crypto libraries: OpenSSL (RHEL 9.8 via AIPCC base), libcurl, libgit2, gRPC, cloud SDKs
+- Certificates: system trust store; certifi >= 2026.10.19 enforced (eMudhra CA fix)
+- FIPS: no explicit opt-in. The binary is prebuilt in the external el9ai RPM stream,
+  so its build flags and OpenSSL linkage are not visible in this repo.
+
+Known Risks / Observations:
+1. gRPC (8001) and REST (8888) bind 0.0.0.0 in plaintext. Platform ingress and
+   NetworkPolicy are the only protection.
+2. POST /v1/config/reload is an unauthenticated administrative endpoint.
+3. The API key protects only /v3 generative endpoints. /v1, /v2 and gRPC inference
+   stay open.
+4. CORS defaults to "*" for origins, methods and headers.
+5. A S3 endpoint override forces plain HTTP for direct-to-S3 model loading.
+6. MD5 (low-level OpenSSL MD5()) is used for config/graph change detection. This is
+   not a security use, but it may fail under an OpenSSL 3 FIPS provider.
+7. Upstream example NGINX mTLS sidecar (extras/nginx-mtls-auth) uses TLSv1.2 only
+   and is NOT included in the RHOAI image.
+8. Sanity check runs /usr/bin/ovms but ENTRYPOINT is /ovms/bin/ovms (RPM path drift risk).
+
+Build / Supply Chain:
+- Hermetic Konflux build (hermetic: true). Hermeto prefetch for rpm + pip.
+- rpms.lock.yaml: 22 RPMs, cdn.redhat.com, noSources: true, x86_64
+- requirements.txt: uv-compiled with hashes, pip --no-index --require-hashes
+- Base: quay.io/aipcc/base-images/cpu-el9.8 (AIPCC 3.6.0), pinned by digest

@@ -1,0 +1,211 @@
+================================================================================
+PLATFORM NETWORK TOPOLOGY - RHOAI 3.7 (rhods-operator 3.7.0-ea.1, 4da7405)
+Source: PLATFORM.md "Platform Network Architecture" + "Gateway Authentication"
+Status tags: observed | derived | candidate | unresolved
+================================================================================
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  Browsers / API clients / SDKs        MaaS API consumers       Batch clients │
+│         │                                   │                       │        │
+├─────────┼───────────────────────────────────┼───────────────────────┼────────┤
+│  INGRESS (DMZ) - namespace openshift-ingress, OSSM Envoy                     │
+│  GatewayClass controller: openshift.io/gateway-controller/v1                 │
+│         │                                   │                       │        │
+│         ├─→ data-science-gateway            │                       │        │
+│         │   (XKS: rh-ai-gateway)            │                       │        │
+│         │   Host: rh-ai.DOMAIN (legacy data-science-gateway.DOMAIN and       │
+│         │         rhods-dashboard → 301 via dashboard-redirect nginx)        │
+│         │   Exposure: OCP reencrypt Route (OcpRoute mode); XKS LoadBalancer  │
+│         │   Port: 443/TCP HTTPS (TLS, service-CA backend certs)              │
+│         │   Auth: EnvoyFilter data-science-authn-filter                      │
+│         │     → ext_authz HTTP → kube-auth-proxy:8443 /oauth2/auth           │
+│         │       (401 unauthenticated / 403 unauthorized / 202 + identity)    │
+│         │     → Lua: Authorization: Bearer USER_TOKEN, strip cookies         │
+│         │   Mode: IntegratedOAuth (OAuthClient data-science, user:full)      │
+│         │         or OIDC (GatewayConfig.spec.oidc); XKS default None        │
+│         │   Failure: FAIL-CLOSED (no failure_mode_allow)    [observed]       │
+│         │                                                                    │
+│         ├─→ additionalIngresses gateways (NEW 3.7)                           │
+│         │   Per gateway: kube-auth-proxy-NAME:8443, OAuthClient              │
+│         │   data-science-NAME, cookie _oauth2_proxy_NAME, own EnvoyFilter +  │
+│         │   DestinationRule; auth mode inherited; HPA max 10 [observed]      │
+│         │                                   │                       │        │
+│         │                    ┌──────────────┘                       │        │
+│         │                    ├─→ maas-default-gateway               │        │
+│         │                    │   Host: maas.DOMAIN                  │        │
+│         │                    │   Class: maas-gateway-class (gitops) │        │
+│         │                    │          or openshift-default        │        │
+│         │                    │   Creator: admin / odh-gitops Helm   │        │
+│         │                    │     (maas-controller requires it)    │        │
+│         │                    │   Port: 443/TCP HTTPS                │        │
+│         │                    │   Auth: Kuadrant AuthPolicy          │        │
+│         │                    │     maas-api-auth-policy             │        │
+│         │                    │     sk-oai-* API key → maas-api cb   │        │
+│         │                    │     or Kubernetes TokenReview        │        │
+│         │                    │   → TokenRateLimitPolicy (Limitador) │        │
+│         │                    │   → gateway-default-deny (0 req)     │        │
+│         │                    │   → inject X-MaaS-Username/Group/    │        │
+│         │                    │     Subscription; client copies deny │        │
+│         │                    │   → Praxis ext_proc ipp-pre / ipp    │        │
+│         │                    │     failure_mode_allow: false        │        │
+│         │                    │   Legacy IPP pre-stage: FAIL-OPEN    │        │
+│         │                    │                         [observed]   │        │
+│         │                    │                                      │        │
+│         │                    │                 ┌────────────────────┘        │
+│         │                    │                 ├─→ openshift-ai-inference    │
+│         │                    │                 │   Creator: odh-gitops       │
+│         │                    │                 │     kserve-gatewayclass or  │
+│         │                    │                 │     admin [derived on OLM]  │
+│         │                    │                 │   Port: 443/TCP HTTPS       │
+│         │                    │                 │   Auth: odh-model-controller│
+│         │                    │                 │     AuthPolicy: TokenReview │
+│         │                    │                 │     (aud kubernetes.default │
+│         │                    │                 │     .svc) + SAR on          │
+│         │                    │                 │     llminferenceservices;   │
+│         │                    │                 │     honours x-maas-user/    │
+│         │                    │                 │     groups; anonymous if    │
+│         │                    │                 │     enable-auth=false       │
+│         │                    │                 │   EnvoyFilter: TLS cluster  │
+│         │                    │                 │     → Authorino 50051/gRPC  │
+│         │                    │                 │   ext_proc: llm-d EPP 9002  │
+│         │                    │                 │     FULL_DUPLEX_STREAMED    │
+│         │                    │                 │   RISK: Authorino appends   │
+│         │                    │                 │     x-maas-* headers;       │
+│         │                    │                 │     "Needs fix"  [observed] │
+│         │                    │                 │                             │
+│  LEGACY / PARALLEL INGRESS (OpenShift router, HAProxy)                       │
+│   ├─→ Routes: DSP API server / MLMD / minio (Reencrypt, kube-rbac-proxy SAR) │
+│   ├─→ Routes: TrustyAI service, NeMo guardrails (kube-rbac-proxy SAR)        │
+│   ├─→ Routes: Feast UI/registry, model registry REST (optional)              │
+│   ├─→ Routes: odh-observability x5 (Perses / Prometheus)                     │
+│   ├─→ Routes: rhoai-mcp, praxis-grid, openshell (passthrough)                │
+│   ├─→ Routes: llm-d-planner UI/backend - NO AUTH OBSERVED                    │
+│   ├─→ Ingress: ogx-k8s-operator (non-Praxis), kserve raw, llm-d samples      │
+│   │            - no auth at ingress                                          │
+│   └─→ Istio VirtualService: model-registry, DSP, kserve legacy [candidate,   │
+│                probably inactive on RHOAI default path]                      │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INTERNAL (Gateway-only OSSM; no platform-wide sidecar mTLS / PeerAuthn)     │
+│  Backend TLS: service-CA certs + DestinationRule TLS origination             │
+│  DestinationRule insecureSkipVerify: true (data-science-tls-rule, MaaS,      │
+│     llm-d EPP, kserve LLMInferenceService)                                   │
+│                                                                              │
+│  [openshift-ingress]                                                         │
+│   ├─ kube-auth-proxy (2 replicas + HPA; NetworkPolicy: only gateway pods     │
+│   │    on 8443/TCP) ──→ Kubernetes API 443/TCP HTTPS (TokenReview, 10s TTL)  │
+│   └─ dashboard-redirect nginx (301 to rh-ai.DOMAIN)                          │
+│                                                                              │
+│  [redhat-ods-operator]                                                       │
+│   └─ rhods-operator (3 replicas, leader election)                            │
+│        webhooks 9443/TCP, metrics 8443/TCP HTTPS, probes 8081/TCP            │
+│        ──→ Kubernetes API 443/TCP (SA token)                                 │
+│                                                                              │
+│  [redhat-ods-applications]                                                   │
+│   ├─ data-science-gateway HTTPRoutes (ReferenceGrant) ──→                    │
+│   │    odh-dashboard + BFFs (kube-rbac-proxy SAR; user-token → K8s API)      │
+│   │    kubeflow / notebooks, kuberay dashboards, model registry, MLflow,     │
+│   │    data-connect-hub REST (kube-rbac-proxy) + Flight gRPC (in-proc SAR),  │
+│   │    openshell-dashboard                                                   │
+│   ├─ maas-default-gateway ──→ maas-api 8443/TCP HTTPS (trusts X-MaaS-*)      │
+│   │                       ──→ maas-portal 8443/TCP; portal auth via          │
+│   │                           Authorino OPA → http.send kube-auth-proxy 4180 │
+│   │                       ──→ Praxis ext_proc (ai-gateway-controller)        │
+│   │                           ──→ NeMo /v1/checks via kube-rbac-proxy        │
+│   ├─ ai-gateway-payload-processing ext_proc 9004/TCP - NO APP AUTH           │
+│   ├─ models-as-a-service ──→ rhai-db PostgreSQL (sslmode not enforced)       │
+│   ├─ models-as-a-service payload-processing ──→ OTel collector 4317/TCP      │
+│   │    OTLP/gRPC plaintext                                                   │
+│   └─ module operators (kserve, odh-model-controller, workbenches-operator,   │
+│        feast, ray, trainer, spark, trustyai, mlflow, ai-gateway-operator,    │
+│        llm-d-batch-gateway-operator, ogx, mcp-lifecycle)                     │
+│        ──→ Kubernetes API 443/TCP (SA token)                                 │
+│                                                                              │
+│  [redhat-ai-gateway-infra] ai-gateway-operator, ai-gateway-controller        │
+│  [redhat-ai-grid]          praxis-ai-grid-operator; LoadBalancer SWIM        │
+│                            7946/UDP, signals 9091/TCP                        │
+│  [redhat-ods-monitoring]   odh-observability; OTel collector OTLP            │
+│                            4317/4318 TCP (service-CA TLS; NetworkPolicy:     │
+│                            ns label monitoring.opendatahub.io/otlp=true)     │
+│                                                                              │
+│  [User namespaces]                                                           │
+│   ├─ openshift-ai-inference ──→ HTTPRoute ──→ InferencePool                  │
+│   │    ──→ llm-d EPP ext_proc 9002/TCP ──→ vLLM model server 8000/TCP        │
+│   │         (no app auth; NetworkPolicy permissive w/o strict flag)          │
+│   ├─ batch-gateway API (/v1/batches, /v1/files via openshift-ai-inference)   │
+│   │    ──→ processor StatefulSet ──→ batch-internal-gateway (ClusterIP)      │
+│   │        X-Gateway-Token (const-time compare) + deferred SAR with          │
+│   │        persisted user token ──→ InferencePool          [derived]         │
+│   ├─ Notebooks, DSPA stacks (Argo), RayClusters, TrainJobs, FeatureStores,   │
+│   │    TrustyAI / EvalHub / guardrails, OGXServer, MCPServers [candidate gw] │
+│   └─ praxis grid model client ──→ openshift-ai-inference (SA token)          │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EGRESS / EXTERNAL DEPENDENCIES                                              │
+│                                                                              │
+│  [Kubernetes API server - 443/TCP HTTPS]                                     │
+│   - TokenReview / SubjectAccessReview, CR reconciliation, impersonation      │
+│   - Auth: ServiceAccount tokens; forwarded user tokens                       │
+│                                                                              │
+│  [OpenShift OAuth / external OIDC provider - 443/TCP HTTPS]                  │
+│   - Used by: kube-auth-proxy (per gateway)                                   │
+│                                                                              │
+│  [Kuadrant / RHCL - kuadrant-system or rh-connectivity-link]                 │
+│   - Authorino gRPC 50051/TCP (TLS cluster), Limitador                        │
+│   - Used by: MaaS, ai-gateway-controller, odh-model-controller               │
+│                                                                              │
+│  [External LLM providers - HTTPS 443/TCP]                                    │
+│   - ExternalModel / ExternalProvider (inference.opendatahub.io)              │
+│   - Auth: provider API keys injected by Praxis ext_proc                      │
+│                                                                              │
+│  [Container registries - registry.redhat.io / quay.io; ghcr.io for AI Grid]  │
+│   - Images by RELATED_IMAGE_* digests (216 names); pull secrets              │
+│                                                                              │
+│  [Object storage S3/GCS] Tempo trace storage, model artifacts, DSP artifacts │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+NAMESPACES:
+- redhat-ods-operator:      rhods-operator (OLM install namespace)
+- redhat-ods-applications:  module operators and shared services
+- redhat-ods-monitoring:    odh-observability, monitoring stack
+- openshift-ingress:        data-science-gateway, maas-default-gateway,
+                            openshift-ai-inference, kube-auth-proxy,
+                            EnvoyFilters / DestinationRules
+- rh-ai-gateway (XKS):      replacement for data-science-gateway on non-OpenShift
+- redhat-ai-gateway-infra:  ai-gateway-operator / controller
+- redhat-ai-grid:           Praxis AI Grid control plane
+- kuadrant-system / rh-connectivity-link: Authorino, Limitador
+- openshift-kueue-operator: Red Hat build of Kueue
+- rhai-db:                  shared PostgreSQL (rhai-db-operator)
+- User namespaces:          per-project operands
+
+SERVICE MESH CONFIGURATION:
+- Scope:        gateway-only OSSM; no platform-wide sidecar injection observed
+- mTLS:         MIXED - no platform-wide PeerAuthentication
+- Backend TLS:  service-CA serving certs + DestinationRule TLS origination,
+                frequently insecureSkipVerify: true
+- ext_authz:    HTTP to kube-auth-proxy, fail-closed (central + additional gws)
+- ext_proc:     Praxis (fail-closed), legacy IPP (pre-stage fail-open),
+                llm-d EPP (FULL_DUPLEX_STREAMED)
+- Kuadrant:     wasm filter enforcing AuthPolicy / TokenRateLimitPolicy
+- NetworkPolicy defaults permissive/off: LLMInferenceService (w/o strict flag),
+                mcp-lifecycle, dashboard, batch-gateway
+
+RBAC SUMMARY (broadest controller identities, per PLATFORM.md):
+- rhods-operator:        very broad; deploys all module operators, monitoring,
+                         gateway and RBAC resources
+- ai-gateway-operator:   approx. 77 rules
+- dashboard-operator:    approx. 65 rules
+- maas-controller:       creates ClusterRoles/Bindings, EnvoyFilters, Kuadrant
+                         policies cluster-wide (privilege-escalation capable)
+- odh-observability TargetAllocator: Secret read in all namespaces
+- Platform totals: 1613 RBAC rules; leases RBAC in 30 components
+
+CROSS-GATEWAY RISKS:
+- x-maas-* header trust depends on deny rules at every hop; Authorino appends
+  instead of overwriting and batch middleware takes the last value.
+- MaaS and inference Gateways live outside rhods-operator reconciliation
+  (admin or Helm), which can cause class drift: maas-gateway-class vs
+  openshift-default.

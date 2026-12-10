@@ -1,0 +1,140 @@
+DATA SCIENCE PIPELINES (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/data-science-pipelines.md  (branch rhoai-3.7 @ 0d318c7, KFP 2.16.1)
+Scope: one DSPA stack per Data Science Project namespace, deployed by data-science-pipelines-operator (DSPO).
+Note: Route, auth proxy, NetworkPolicies, MariaDB, Minio and MLMD are rendered by DSPO, not by this repo.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                       │
+│                                                                             │
+│  [User / KFP SDK in workbench / odh-dashboard]                              │
+│         │                                                                   │
+│         │ Port: 443/TCP                                                     │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS 1.2+                                              │
+│         │ Auth: Bearer token (OpenShift user or ServiceAccount)             │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (DSPO-managed)                                                     │
+│                                                                             │
+│  [DSPA Route / Gateway]  TLS mode: reencrypt                                │
+│  [kube-rbac-proxy / oauth-proxy]  authenticates caller, sets identity       │
+│         │                                                                   │
+│         │ Port: 8888/TCP (REST) - 8887/TCP gRPC is cluster-internal         │
+│         │ Protocol: HTTP/HTTPS                                              │
+│         │ Encryption: TLS 1.2+ ONLY if --tlsCertPath/--tlsCertKeyPath set   │
+│         │ Auth: KUBEFLOW_USERID_HEADER or Bearer SA token (MULTIUSER=true)  │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - Namespace: <DSPA namespace>                             │
+│                                                                             │
+│  [ml-pipeline API server]  image odh-ml-pipelines-api-server-v2             │
+│  - ServiceAccount: ml-pipeline                                              │
+│  - Listeners: 8888/TCP REST+grpc-gateway, 8887/TCP gRPC, 8443/TCP webhook   │
+│  - TLS: MinVersion TLS 1.2 (default), cipher list configurable;             │
+│         InsecureCipherSuites() names accepted; plaintext if no cert         │
+│  - AuthZ: SubjectAccessReview on pipelines.kubeflow.org pseudo-resources    │
+│           (only when MULTIUSER=true; otherwise IsAuthorized returns nil)    │
+│  - Unauthenticated: /metrics, /apis/v*/healthz                              │
+│         │                                                                   │
+│         ├──► kube-apiserver   6443/TCP HTTPS TLS 1.2+   SA token            │
+│         │      Workflow/ScheduledWorkflow/Pipeline CRUD, TokenReview, SAR,  │
+│         │      pods/log, secrets/configmaps                                 │
+│         ├──► MariaDB          3306/TCP MySQL (5432/TCP PostgreSQL)          │
+│         │      Encryption: optional TLS (DSN)   Auth: DB user/password      │
+│         ├──► Minio            9000/TCP HTTP     Auth: access/secret key     │
+│         ├──► MLMD gRPC        8080/TCP gRPC     optional TLS, NO auth       │
+│         ▲                                                                   │
+│         │ 8443/TCP HTTPS (caBundle) - kube-apiserver admission calls        │
+│         │ /webhooks/validate-pipelineversion, /webhooks/mutate-...          │
+│         │ failurePolicy: Fail                                               │
+│                                                                             │
+│  [Persistence Agent]  image odh-ml-pipelines-persistenceagent-v2            │
+│  - ServiceAccount: ml-pipeline-persistenceagent    (no listener)            │
+│  - ──► kube-apiserver 6443/TCP  watch Workflows/SWFs, delete after TTL      │
+│  - ──► ml-pipeline 8887/TCP gRPC + 8888/TCP HTTP                            │
+│        Encryption: TLS if --mlPipelineServiceTLSEnabled + --caCertPath      │
+│        Auth: projected SA token, audience pipelines.kubeflow.org (refreshed)│
+│                                                                             │
+│  [ScheduledWorkflow Controller]  image odh-ml-pipelines-scheduledworkflow-v2│
+│  - ServiceAccount: ml-pipeline-scheduledworkflow                            │
+│  - Listener: 9090/TCP /metrics  plain HTTP, unauthenticated                 │
+│  - ──► kube-apiserver 6443/TCP  watch ScheduledWorkflows, emit Events       │
+│  - ──► ml-pipeline 8887/TCP gRPC  CreateRun   TLS if enabled, SA token      │
+│                                                                             │
+│  [Argo Workflow pods]  driver + launcher + user container                   │
+│  - ServiceAccount: pipeline-runner  (BROAD: * on pods, pods/exec, PVCs,     │
+│                     deployments, jobs, kubeflow.org/*)                      │
+│  - ──► ml-pipeline 8887/TCP gRPC   cache lookup, task reporting, SA token   │
+│  - ──► MLMD 8080/TCP gRPC          optional TLS, no auth                    │
+│  - ──► Minio 9000/TCP / S3 443/TCP artifacts, access key from secret        │
+│  - ──► kube-apiserver 6443/TCP     secrets/configmaps, PVCs                 │
+│         │                                                                   │
+├─────────┼───────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress)                                                 │
+│         ▼                                                                   │
+│  [External S3]          443/TCP HTTPS   access key / AWS credential chain   │
+│  [MLflow] (optional)    443/TCP HTTPS   TLS 1.2+, kfp-mlflow-credentials    │
+│                         RISK: insecureSkipVerify propagated to driver/launcher│
+│  [Pipeline URL hosts]   443/TCP (80 if PIPELINE_URL_ALLOW_HTTP)             │
+│                         SSRF controls: PIPELINE_URL_ALLOWED_DOMAINS, timeout│
+│                                                                             │
+│  [Prometheus] ──► ml-pipeline 8888/TCP /metrics, SWF 9090/TCP /metrics      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (upstream namespace Roles; DSPO renders per-DSPA equivalents):
+- Role: ml-pipeline  (SA ml-pipeline)
+  - "": pods, pods/log                           delete, get, list
+  - "": configmaps, secrets                      get
+  - argoproj.io: workflows                       create, delete, get, list, patch, update, watch
+  - kubeflow.org: scheduledworkflows(+finalizers) create, delete, get, list, patch, update
+  - pipelines.kubeflow.org: pipelines, pipelineversions(+finalizers,status)
+                                                 create, delete, get, list, patch, update, watch
+  - authentication.k8s.io: tokenreviews          create
+  - authorization.k8s.io: subjectaccessreviews   create
+  - mlflow.kubeflow.org: experiments             create, get, list, update
+- Role: ml-pipeline-persistenceagent-role
+  - argoproj.io workflows / kubeflow.org scheduledworkflows   get, list, watch
+  - pipelines.kubeflow.org scheduledworkflows, workflows      report
+  - pipelines.kubeflow.org runs                               readArtifact, reportMetrics
+- Role: ml-pipeline-scheduledworkflow-role
+  - argoproj.io workflows                                     create, delete, get, list, patch, update, watch
+  - kubeflow.org scheduledworkflows(+finalizers)              create, delete, get, list, patch, update, watch
+  - pipelines.kubeflow.org runs                               create
+  - "" events                                                 create, patch
+- Role: pipeline-runner  (all user workflow pods)
+  - "": pods, pods/exec, pods/log, services, PVs, PVCs        *
+  - "": secrets / configmaps                                  get / get, list, watch
+  - apps, extensions: deployments, replicasets; batch: jobs; kubeflow.org: *   *
+  - argoproj.io: workflows / workflowtaskresults              get, list, patch, update, watch / create, patch
+  - snapshot.storage.k8s.io volumesnapshots                   create, delete, get
+  - machinelearning.seldon.io seldondeployments               *
+  - mlflow.kubeflow.org experiments                           create, get, list, update
+- Role: kubeflow-pipelines-public -> Group system:authenticated  ("" configmaps: get, list, watch)
+
+Authentication & Authorization:
+- MULTIUSER=true : Bearer SA token -> TokenReview (aud pipelines.kubeflow.org) OR trusted
+                   KUBEFLOW_USERID_HEADER; then SubjectAccessReview per namespace.
+                   RISK: header path trusts upstream proxy (spoofing if bypassed).
+- MULTIUSER_SHARED_READ : get/list authorization skipped.
+- MULTIUSER=false (single-namespace DSPA) : no in-process authz; access enforced only at
+                   the DSPO Route auth proxy. In-cluster callers reaching the Service are unauthenticated.
+- Webhooks :8443 : kube-apiserver admission, caBundle-verified TLS, failurePolicy Fail.
+
+Service Mesh / Network Policy:
+- No Istio policy for the API server in this repo. DSPO generates NetworkPolicies in RHOAI.
+- Upstream option only: Istio AuthorizationPolicy restricting mysql to KFP SAs.
+
+Secrets:
+- kfp-api-webhook-cert (kubernetes.io/tls) - API/webhook serving cert; service-ca via DSPO (RHOAI), cert-manager upstream; auto-rotated
+- ds-pipeline-db-<dspa> / mysql-secret (Opaque) - DB credentials; not rotated
+- ds-pipeline-s3-<dspa> / mlpipeline-minio-artifact (Opaque) - object store keys; not rotated
+- kfp-mlflow-credentials (Opaque) - MLflow credentials; resourceNames-restricted RBAC
+- CA bundle (CABUNDLE_SECRET_NAME / CABUNDLE_CONFIGMAP_NAME) - custom CA propagated to workflow pods
+- Projected SA token (aud pipelines.kubeflow.org) - persistence agent -> API server; kubelet-rotated
+- RISK: default minio/minio123 credentials in backend/src/apiserver/config/config.json (overridden by DSPO)
+
+Crypto / FIPS:
+- Go native FIPS 140-3 module: GOFIPS140=v1.0.0, -tags no_openssl (UBI 10 images)
+- api-server CGO_ENABLED=1 (dynamic); persistenceagent, scheduledworkflow, driver CGO_ENABLED=0;
+  launcher fully static. Runtime FIPS mode depends on host kernel flag (GODEBUG not forced).
+- SHA-256 for cache keys; no MD5/RC4 in backend runtime code.

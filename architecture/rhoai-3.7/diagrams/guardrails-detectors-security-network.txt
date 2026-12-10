@@ -1,0 +1,117 @@
+guardrails-detectors - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/guardrails-detectors.md (commit eb67888, branch rhoai-3.7)
+
+Key facts: every detector serves PLAINTEXT HTTP (uvicorn CLI, no --ssl-* flags).
+The application has NO authentication. Transport security and authN/authZ come
+only from the platform (KServe enable-auth proxy, service mesh, network placement).
+No Route / HTTPRoute / Gateway is defined. No NetworkPolicy is shipped.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  IN-CLUSTER CALLERS                                                          │
+│                                                                              │
+│  [FMS Guardrails Orchestrator]          [Any in-cluster pod]                 │
+│         │                                  (can reach detectors directly    │
+│         │                                   unless enable-auth / NetPol)    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  PLATFORM ENFORCEMENT (optional, not in this repo)                           │
+│         │                                                                    │
+│         │ Port: 8000/TCP (or auth proxy port)                                │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: none at app; platform-dependent (mesh mTLS if present) │
+│         │ Auth: K8s Bearer token when security.opendatahub.io/enable-auth    │
+│         ▼                                                                    │
+│  [KServe / odh-model-controller auth proxy]                                  │
+│  - Policy: SubjectAccessReview on the InferenceService (platform-defined)    │
+│  - Example ISVC also sets sidecar.istio.io/inject: 'true'                    │
+│         │                                                                    │
+│         │ Port: 8000/TCP  Protocol: HTTP  Encryption: none (plaintext)       │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: user project (one ISVC per project; stateless; single-tenant)    │
+│                                                                              │
+│  [HF detector predictor pod]  Service: <isvc>-predictor (ClusterIP)          │
+│  - Image: quay.io/rhoai/odh-guardrails-detector-huggingface-runtime-rhel9    │
+│  - Port: 8000/TCP HTTP, 1 uvicorn worker                                     │
+│  - Endpoints: POST /api/v1/text/contents, GET /metrics, GET /health          │
+│  - Auth in app: none (dependencies=[], no middleware)                        │
+│  - K8s API access: none (no RBAC needed)                                     │
+│  - Model: /mnt/models (MODEL_DIR) filled by KServe storage initializer       │
+│         ▲                                                                    │
+│         │ Port: 9000/TCP (demo)  Protocol: HTTP (S3)                         │
+│         │ Encryption: none (demo)  Auth: data-connection access keys         │
+│         │                                                                    │
+│  [minio-guardrails-guardian] (DEMO ONLY, not shipped)                        │
+│  - Hardcoded credentials THEACCESSKEY / THESECRETKEY                         │
+│  - Init container: huggingface.co 443/TCP HTTPS TLS, no auth                 │
+│                                                                              │
+│  [LLM Judge detector] (upstream example, not built for RHOAI)                │
+│  - Image: quay.io/trustyai/guardrails-detector-llm-judge:latest              │
+│  - Port: 8000/TCP HTTP, 4 workers                                            │
+│  - Endpoints: POST /api/v1/text/contents, POST /api/v1/text/generation,      │
+│               GET /api/v1/metrics, GET /metrics, GET /health                 │
+│  - Auth: none; detector-id header required (presence only, not auth)         │
+│         │                                                                    │
+│         │ Port: deployment-specific (example 8080/TCP)                       │
+│         │ Protocol: HTTP (example) / HTTPS                                   │
+│         │ Encryption: none in example; TLS if https URL (certifi CA bundle)  │
+│         │ Auth: none (Judge.from_url sends no credentials)                   │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: orchestrator namespace                                           │
+│                                                                              │
+│  [Built-in detector]  (deployed next to the orchestrator; ClusterIP/sidecar) │
+│  - Image: rhoai/odh-built-in-detector-rhel9 (no PipelineRun on rhoai-3.7)    │
+│  - Port: 8080/TCP HTTP, 4 workers   Encryption: none   Auth: none            │
+│  - Endpoints: POST /api/v1/text/contents, GET /registry, /metrics, /health   │
+│  - Request-supplied regex: per-match timeout REGEX_TIMEOUT (1.0s)            │
+│  - XML schema: xmlschema defuse='always', allow='none' (XXE blocked)         │
+│  - RISK: loads operator-supplied custom_detectors.py via importlib;          │
+│    AST check is best-effort, NOT a sandbox -> code runs as the pod           │
+│  - RISK: custom functions may receive ALL incoming request headers           │
+│    (may include forwarded bearer tokens)                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [Judge LLM - vLLM / OpenAI-compatible] VLLM_BASE_URL                        │
+│  - e.g. http://qwen2-predictor:8080 ; tenant isolation = whatever vLLM does  │
+│  [huggingface.co] 443/TCP HTTPS - demo init container only                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Ingress:
+- None defined. Example ISVCs use RawDeployment with
+  serving.knative.openshift.io/enablePassthrough: 'true'. External exposure,
+  if any, is handled by KServe / odh-model-controller.
+
+RBAC Summary:
+- ClusterRoles: none. Detectors make no Kubernetes API calls.
+- RoleBinding: user-one-view (DEMO) - ClusterRole view -> SA user-one
+  (huggingface/deploy/model_container.yaml:112-127; not used by any detector)
+
+Authentication & Authorization:
+- All detector HTTP endpoints: no auth in application; open to any caller that
+  can reach the pod.
+- HF / LLM Judge ISVC predictor: K8s token via platform auth proxy when
+  security.opendatahub.io/enable-auth: 'true' (SubjectAccessReview on ISVC).
+- LLM Judge content/generation: detector-id header must be present; not validated.
+
+Service Mesh Configuration:
+- None defined in the repo. Example ISVC requests Istio sidecar injection.
+- No PeerAuthentication / AuthorizationPolicy / NetworkPolicy shipped.
+
+Secrets:
+- aws-connection-minio-data-connection-guardrails-guardian (DEMO, Opaque,
+  opendatahub.io/connection-type: s3) - S3 data connection for the storage
+  initializer; hardcoded demo credentials; provisioned by example manifest;
+  no rotation.
+
+TLS / FIPS:
+- No in-process TLS in shipped entry points. Unused common/app.py:main()
+  supports ssl_* config and CERT_REQUIRED (mTLS) via CONFIG_FILE_PATH.
+- Crypto: stdlib ssl (system OpenSSL from RHEL 9.8 AIPCC base) only.
+  uv removed from images (RHOAIENG-97373). No non-FIPS crypto found.
+
+Observability:
+- /metrics on 8000/TCP (HF, LLM Judge) and 8080/TCP (built-in), HTTP, no auth.
+- Counters: trustyai_guardrails_{detections,requests,errors,runtime}.
+- Known issue: llm_judge example runtime annotates prometheus.io/port 8080
+  while the container listens on 8000.

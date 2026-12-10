@@ -1,0 +1,44 @@
+sequenceDiagram
+    participant User as User / RHOAI Dashboard
+    participant Browser as Browser
+    participant API as kube-apiserver<br/>6443/TCP HTTPS TLS 1.2+
+    participant Ctrl as workspaces-controller<br/>webhook 9443/TCP HTTPS
+    participant SCA as OpenShift service-ca
+    participant GW as data-science-gateway<br/>443/TCP HTTPS
+    participant Proxy as kube-rbac-proxy sidecar<br/>8443/TCP HTTPS
+    participant IDE as IDE container<br/>127.0.0.1:8888 HTTP
+    participant Prom as Prometheus<br/>monitoring namespaces
+
+    Note over User,SCA: Flow 1: User creates a Workspace (gateway mode)
+    User->>API: Create Workspace<br/>User Bearer token, RBAC workspaces-edit
+    API->>Ctrl: POST /validate-kubeflow-org-v1beta1-workspace<br/>443→9443/TCP, TLS cluster profile, service-CA bundle
+    Ctrl-->>API: Admission allowed / denied (failurePolicy=Fail)
+    API-->>Ctrl: Watch event (controller SA token)
+    Ctrl->>API: Create SA, RoleBindings, Service, proxy ConfigMap/Service,<br/>StatefulSet with sidecar, ReferenceGrant (user ns)
+    Ctrl->>API: Create ClusterRoleBinding system:auth-delegator (cluster)<br/>and HTTPRoute (controller ns)
+    SCA->>API: Secret ws-kube-rbac-proxy-tls (user ns)<br/>via Service annotation
+
+    Note over Browser,IDE: Flow 2: User connects to the Workspace IDE
+    Browser->>GW: HTTPS 443/TCP /workspace/connect/ns/name/port-id/<br/>Platform OAuth/OIDC (kube-auth-proxy at gateway)
+    GW->>Proxy: HTTPS 8443/TCP, service-CA TLS<br/>Bearer token forwarded
+    Proxy->>API: TokenReview + SubjectAccessReview<br/>get workspaces/name in ns (workspace SA, auth-delegator)
+    API-->>Proxy: Allowed
+    Proxy->>IDE: HTTP loopback<br/>X-Auth-Request-User / -Groups
+    IDE-->>Proxy: IDE response
+    Proxy-->>GW: Response
+    GW-->>Browser: Response
+
+    Note over API,IDE: Flow 3: Activity probe and idle culling
+    alt Jupyter probe
+        Ctrl->>IDE: HTTP GET /api/status via Workspace Service<br/>plaintext, no auth (10s context timeout)
+        IDE-->>Ctrl: Activity status
+    else Script probe
+        Ctrl->>API: pods/exec (SPDY/WebSocket over TLS)<br/>controller SA token
+        API-->>Ctrl: Script output
+    end
+    Ctrl->>API: Update Workspace status<br/>set spec.paused=true when idle
+
+    Note over Ctrl,Prom: Flow 4: Metrics scraping
+    Prom->>Ctrl: GET /metrics 8443/TCP HTTPS (service-CA)<br/>Bearer SA token
+    Ctrl->>API: TokenReview + SubjectAccessReview
+    Ctrl-->>Prom: Metrics

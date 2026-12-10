@@ -1,0 +1,122 @@
+llm-d-kv-cache - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-kv-cache.md (commit 3fd6915, upstream main)
+Note: Topology is based on the vllm-setup-helm reference chart. deploy/ kustomization is
+incomplete (Service, Route, RBAC files missing). There is no service mesh and no NetworkPolicy shipped.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER NETWORK (in-cluster clients; no NetworkPolicy, no mTLS)             │
+│                                                                              │
+│  [vLLM model server pods]           [llm-d-router / scheduler] [Prometheus]  │
+│   ZMQ PUB, topic kv@<podIP>@<model>        │                       │         │
+│         │                                  │                       │         │
+│         │ Port: 5557/TCP                   │ Port: 8080/TCP        │ 8080/TCP│
+│         │ Protocol: ZMQ (msgpack)          │ Protocol: HTTP        │ HTTP    │
+│         │ Encryption: NONE (no CURVE)      │ Encryption: NONE      │ NONE    │
+│         │ Auth: NONE (topic prefix only)   │ Auth: NONE            │ NONE    │
+│         │                                  │ POST /score_*         │ /metrics│
+│         ▼                                  ▼                       ▼         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: inference pool / Helm release                                    │
+│                                                                              │
+│  Service: <release>-kv-cache-manager (ClusterIP)                             │
+│   - 5557/TCP -> zmq   (ZMQ, plaintext, no auth)                              │
+│   - 8080/TCP -> http  (HTTP, plaintext, no auth)                             │
+│                                                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐  │
+│  │ POD: kv-cache-manager  (non-root UID 65532, UBI9 runtime)              │  │
+│  │                                                                        │  │
+│  │  [kv-cache-manager]  /app/kv-cache-manager (examples/kv_events/online) │  │
+│  │   - ZMQ SUB bind tcp://*:5557                                          │  │
+│  │   - HTTP :8080  /score_completions, /score_chat_completions, /metrics  │  │
+│  │   - Index: in-memory (default) | Redis/Valkey (optional)               │  │
+│  │         │                                                              │  │
+│  │         │ Transport: Unix domain socket (shared emptyDir)              │  │
+│  │         │ Path: /tmp/tokenizer/tokenizer-uds.socket                    │  │
+│  │         │ Protocol: gRPC (100 MB max message)                          │  │
+│  │         │ Encryption: NONE (insecure creds; pod-local)                 │  │
+│  │         │ Auth: filesystem permissions (UID 65532)                     │  │
+│  │         ▼                                                              │  │
+│  │  [UDS tokenizer sidecar] (optional, Python 3.12, vLLM 0.19.1 CPU)      │  │
+│  │   - gRPC TokenizationService on UDS                                    │  │
+│  │   - /healthz 8082/TCP HTTP (0.0.0.0, no auth)                          │  │
+│  └────────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+│  [PVC evictor] (separate Deployment, restricted securityContext)             │
+│   - POSIX FS access to KV-cache PVC (volume mount)                           │
+│   - Optional ZMQ PUB bind (STORAGE_EVENTS_ENDPOINT, e.g. 5559/TCP)           │
+│     BlockRemoved events; Encryption: NONE; Auth: NONE                        │
+│                                                                              │
+│  Egress from kv-cache-manager pod:                                           │
+│         │                                                                    │
+│         ├── Redis/Valkey (optional)                                          │
+│         │    Port: URL-configured (6379/TCP typical)                         │
+│         │    Protocol: RESP/TCP                                              │
+│         │    Encryption: TLS ONLY with rediss:// or valkeys:// (no MinVersion│
+│         │                or cipher config; go-redis defaults)                │
+│         │    Auth: credentials embedded in URL                               │
+│         │                                                                    │
+│         ├── OpenTelemetry Collector (library/gRPC example; not initialized   │
+│         │    by the online binary)                                           │
+│         │    Port: 4317/TCP  Protocol: OTLP/gRPC                             │
+│         │    Encryption: NONE (WithInsecure() hardcoded)  Auth: NONE         │
+│         │                                                                    │
+│         └── Kubernetes API (pod_reconciler example only)                     │
+│              Port: 6443/TCP  Protocol: HTTPS  TLS 1.2+  Auth: ServiceAccount │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Internet)                                                │
+│                                                                              │
+│  [Hugging Face Hub / ModelScope]                                             │
+│   - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS (library default)        │
+│   - Auth: HF_TOKEN (from Secret, env var)                                    │
+│   - Purpose: tokenizer download (kv-cache-manager and UDS tokenizer)         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Ingress:
+- OpenShift Route (deploy/openshift/route.yaml) is referenced by the kustomization, but
+  the file is absent. No external exposure is defined in the checkout.
+
+Example-only listeners (not in the shipped image):
+- IndexerService.GetPodScores  50051/TCP gRPC, plaintext, no auth (examples/kv_cache_index_service)
+
+RBAC Summary:
+- ClusterRoles: none in the checkout.
+- Roles: deploy/rbac/exec-rbac-role.yaml is referenced but missing.
+- RoleBinding: ${PROJECT_NAME}-exec-rbac-rolebinding (referenced, missing) in ${NAMESPACE}
+  -> exec-rbac-role -> ServiceAccount operator-controller-manager (from StatefulSet)
+- The kv-cache-manager makes no Kubernetes API calls.
+- The pod_reconciler example needs get/list/watch on core/v1 pods. No manifest grants this.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy, or NetworkPolicy shipped.
+
+Authentication & Authorization:
+- :8080 /score_*, /metrics  -> none; open to any in-cluster client that can reach the pod
+- :5557 ZMQ SUB             -> none (no CURVE/ZAP); any reachable publisher can inject or
+                               forge BlockStored/BlockRemoved events (index poisoning)
+- UDS tokenizer socket      -> filesystem permissions on shared emptyDir; pod-local only
+- :50051 IndexerService     -> none (example only)
+
+Secrets:
+- {{ .Values.secret.name }} (Opaque) - Hugging Face token (HF_TOKEN) for vLLM and
+  kv-cache-manager; provisioned by Helm (secret.hfTokenValue) or manually; no auto-rotation
+- Redis/Valkey credentials - embedded in the index URL (not a dedicated Secret)
+
+Crypto / FIPS:
+- Build: no strictfipsruntime flags; CGO_ENABLED not set explicitly; builder golang:1.24
+  vs go.mod go 1.25.0 (relies on toolchain auto-download)
+- Runtime: UBI9 :latest (OpenSSL inherited); Python images use python:3.12-slim (Debian)
+- No crypto/tls server config; all listeners plaintext
+- FNV-64a (block keys) and FNV-32a (sharding) are non-cryptographic hashes, used for
+  vLLM parity only and not security-relevant
+
+Multi-Tenancy Risks:
+- One manager per inference pool by convention; no auth, so cross-namespace callers can
+  query or poison the index
+- A shared Redis has no tenant key prefixing; pools sharing one Redis merge indices
+
+Supply Chain Notes:
+- No Konflux/Tekton config, rpms.lock.yaml, or Hermeto on the upstream branch
+- EPEL RPMs installed from the internet; unpinned Python pip installs; vLLM wheel by URL
+- Helm default image is from a personal registry (quay.io/vmaroon/...)
+- PVC evictor images are cosign-signed in CI

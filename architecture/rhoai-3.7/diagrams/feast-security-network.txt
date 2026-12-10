@@ -1,0 +1,154 @@
+FEAST (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/feast.md  (feast d37de22, Feast 0.68.0)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                         │
+│                                                                               │
+│  [User browser]                        [Dashboard BFF / Iceberg client]       │
+│         │                                        │                            │
+│         │ Port: 443/TCP                          │ Port: 443/TCP              │
+│         │ Protocol: HTTPS                        │ Protocol: HTTPS            │
+│         │ Encryption: TLS (router)               │ Encryption: TLS (router)   │
+│         │ Auth: NONE (UI server)                 │ Auth: Bearer user token    │
+│         ▼                                        ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (OpenShift Router)                                                   │
+│                                                                               │
+│  [Route feast-<name>-ui]               [Route Data Registry]                  │
+│  - 443/TCP → 8443/TCP                  - 443/TCP → 8443/TCP                   │
+│  - TLS: Reencrypt                      - TLS: Reencrypt, destinationCA =      │
+│  - insecure → Redirect                   service-CA; insecure → Redirect      │
+│    (only when UI TLS enabled)          - Bearer passthrough                   │
+│         │                                        │                            │
+│         │ 8443/TCP HTTPS (service-CA)            │ 8443/TCP HTTPS (service-CA)│
+│         ▼                                        ▼                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - FeatureStore namespace (per CR)                           │
+│  NetworkPolicy ingress allow: same-ns, dashboard, workbench, router,          │
+│  remote-registry, operator-ns, monitoring.  Egress: ALLOW-ALL.                │
+│                                                                               │
+│  [Workbench / Model server / SDK client]                                      │
+│         │                                                                     │
+│         │ Port: 443/TCP (Service) → 6567/TCP                                  │
+│         │ Protocol: HTTPS                                                     │
+│         │ Encryption: TLS (service-CA; Python server TLS defaults)            │
+│         │ Auth: Bearer K8s SA/user token (TokenReview) or OIDC JWT            │
+│         │       (NONE if spec.authz unset)                                    │
+│         ▼                                                                     │
+│  Pod: Deployment feast-<name>  (SA: feast-<name>)                             │
+│  Image: quay.io/rhoai/odh-feature-server-rhel9                                │
+│   ├─ Online server      443→6567 HTTPS   Feast authz (FastAPI Depends)        │
+│   ├─ Registry gRPC      443→6571 gRPC TLS AuthInterceptor                     │
+│   ├─ Registry REST      443→6573 HTTPS   Feast authz (project-scoped)         │
+│   ├─ Offline (Flight)   443→8816 gRPC TLS Flight token extractor              │
+│   ├─ UI                 443→8443 HTTPS   ** NO AUTH **                         │
+│   ├─ MCP                443→8101 HTTPS   configurable                         │
+│   └─ /metrics           8000 HTTP        ** NO AUTH, NO TLS **                │
+│         │                                                                     │
+│         │ Online → Registry: 6571/TCP gRPC, TLS                               │
+│         │ Auth: intra-comm HS256 JWT (key in ConfigMap feast-<name>-intra-comm)│
+│         ▼                                                                     │
+│  Lineage Deployment       6580/6581 (TLS)                                     │
+│  CronJob (ose-cli `oc`)   → K8s API pods/exec, 6443/TCP HTTPS/WSS, SA token   │
+│                                                                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - rhoai-data-registry (Data Registry mode, singleton)       │
+│                                                                               │
+│  [kube-rbac-proxy]  8443/TCP HTTPS (service-CA)                               │
+│  - TokenReview + SAR on dataregistry.opendatahub.io/registries                │
+│  - SA bound to system:auth-delegator                                          │
+│         │                                                                     │
+│         │ Port: 127.0.0.1:6572/TCP                                            │
+│         │ Protocol: HTTP                                                      │
+│         │ Encryption: NONE (loopback inside pod)                              │
+│         │ Auth: X-Remote-User header + Bearer                                 │
+│         ▼                                                                     │
+│  [Data Registry server]  serve_registry --rest-api                            │
+│  - Server-side SAR per namespace/table/volume (caller's token)                │
+│  - SAR cache keyed by SHA-256 token fingerprint (max 10k)                     │
+│                                                                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - redhat-ods-applications                                   │
+│                                                                               │
+│  [feast-operator]  SA: feast-operator-controller-manager                      │
+│  - Image: quay.io/rhoai/odh-feast-operator-rhel9 (strictfipsruntime, CGO)     │
+│  - /metrics 8443/TCP HTTPS, cluster APIServer TLS profile (Intermediate       │
+│    fallback), TokenReview + SAR; cert controller-manager-metrics-tls          │
+│  - /healthz,/readyz 8081/TCP HTTP, no auth                                    │
+│         │                                                                     │
+│         │ Port: 6443/TCP  HTTPS  TLS 1.2+  SA token                           │
+│         ▼                                                                     │
+│  [Kubernetes API]  (also used by Feast servers, kube-rbac-proxy, DR server    │
+│                     for TokenReview / SubjectAccessReview)                    │
+│                                                                               │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress unrestricted)                                      │
+│                                                                               │
+│  [PostgreSQL]       5432/TCP  libpq  sslmode configurable  creds from Secret  │
+│  [Redis/Valkey]     6379/TCP  TCP    TLS configurable      password (Secret)  │
+│  [S3/GCS/Azure]     443/TCP   HTTPS  TLS                   cloud credentials  │
+│  [OIDC IdP]         443/TCP   HTTPS  TLS (verify_ssl:false opt-out)  JWKS     │
+│  [MLflow/OpenLineage] 443/TCP HTTPS  TLS                   Bearer / API key   │
+│  [Ray / Spark]      various   gRPC/HTTPS  configurable     FEAST_RAY_AUTH_TOKEN│
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: feast-operator-manager-role  (bound to feast-operator-controller-manager)
+  - core: configmaps, PVCs, services, pods, serviceaccounts, namespaces - CRUD/watch
+  - core: pods/exec - create;  secrets, pods/log - get (CLUSTER-WIDE)
+  - apps/autoscaling/batch/policy: deployments, HPAs, cronjobs, PDBs - CRUD/watch
+  - rbac.authorization.k8s.io: roles, rolebindings, clusterrolebindings - CRUD/watch
+  - rbac.authorization.k8s.io: clusterroles - create, get, list, watch, update, delete, BIND
+  - feast.dev: featurestores (+status, finalizers)
+  - dataregistry.opendatahub.io: registries, namespaces, tables, volumes, generic-tables
+  - route.openshift.io: routes, routes/custom-host
+  - networking.k8s.io networkpolicies; monitoring.coreos.com servicemonitors
+  - sparkoperator.k8s.io sparkapplications - create, delete, get
+  - authentication.k8s.io tokenreviews - create
+  - read-only: kubeflow.org notebooks, mlflow.opendatahub.io mlflows,
+    config.openshift.io apiservers, CRDs, OLM catalogs/extensions
+- ClusterRole: feast-operator-metrics-auth-role - tokenreviews, subjectaccessreviews: create
+- ClusterRole: feast-operator-metrics-reader - nonResourceURL /metrics: get
+- ClusterRole: feast-operator-openshift-tls-profile-reader - apiservers: get, list, watch
+- Role: feast-operator-leader-election-role (redhat-ods-applications) - configmaps, leases, events
+- Runtime: per-FeatureStore Roles/RoleBindings from spec.authz.kubernetes.roles
+- Runtime: <name>-data-registry-auth-delegator → system:auth-delegator
+- Runtime: feast-data-registry-viewer / feast-data-registry-admin (aggregated)
+
+Authentication & Authorization:
+- Feast online / registry REST: Bearer (TokenReview | OIDC JWT via JWKS | intra-comm HS256)
+  enforced by FastAPI Depends(); Feast Permission objects. NONE if spec.authz unset.
+- Registry gRPC: AuthInterceptor (omitted when auth type NONE)
+- Offline Arrow Flight: Flight header token + security manager
+- Data Registry: kube-rbac-proxy coarse SAR + server-side fine-grained SAR
+- Feast UI: NONE (relies on Route exposure + NetworkPolicy)
+- Operator /metrics: TokenReview + SAR (controller-runtime filter)
+
+Service Mesh Configuration:
+- None. Feast does not use a service mesh or Gateway API HTTPRoutes.
+  Transport security is OpenShift service-CA TLS + Route reencrypt.
+
+Secrets:
+- controller-manager-metrics-tls (kubernetes.io/tls) - operator metrics cert, service-CA, auto-rotate
+- feast-<name>-<service>-tls (kubernetes.io/tls) - Feast server certs, service-CA, auto-rotate
+- <name>-data-registry-tls (kubernetes.io/tls) - kube-rbac-proxy cert, service-CA, auto-rotate
+- DBPersistence.secretRef (Opaque) - store connection params, user-provided, no rotation
+  ** values are merged into FEATURE_STORE_YAML_BASE64 Deployment env (readable with get deployments)
+- authz.oidc.secretRef (Opaque) - OIDC client/discovery settings, user-provided
+- feast-<name>-intra-comm (** ConfigMap, not Secret **) - random 32-byte HS256 key, no rotation
+- Env credentials: AWS_SECRET_ACCESS_KEY, MLFLOW_TRACKING_TOKEN, FEAST_RAY_AUTH_TOKEN,
+  FEAST_OPENLINEAGE_API_KEY, FEAST_OIDC_TOKEN, PINECONE_API_KEY, ...
+
+TLS / FIPS:
+- Operator: Go crypto/tls with cluster APIServer TLS profile; strictfipsruntime; ubi-minimal-pqc:9.8
+- Python servers: uvicorn/gunicorn/grpc defaults (no explicit min version/ciphers);
+  FIPS depends on AIPCC RHEL 9.8 base OpenSSL
+- Non-FIPS risks: HS256 shared-secret JWT; OIDC verify_ssl:false opt-out
+
+Key Risks:
+1. Secret-sourced store credentials exposed via Deployment env (FEATURE_STORE_YAML_BASE64)
+2. Intra-comm HS256 key stored in a ConfigMap → token forgery by ConfigMap readers
+3. Stores without spec.authz run unauthenticated; Feast UI never authenticates
+4. Egress unrestricted (allow-all egress NetworkPolicy)
+5. Operator SA: cluster-wide get secrets, pods/exec, bind on ClusterRoles
+6. Feast /metrics on 8000 is plaintext and unauthenticated

@@ -1,0 +1,112 @@
+llm-d-inference-sim - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-inference-sim.md (commit f2847575)
+NOTE: Test/simulation tool. No authentication on any endpoint. Not productized
+      on this branch (no Konflux build). Intended for trusted test namespaces only.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                   │
+│                                                                         │
+│  [External Client]  (only if Helm ingress.enabled=true; default false)  │
+│         │                                                               │
+│         │ Port: 80/443 TCP                                              │
+│         │ Protocol: HTTP/HTTPS                                          │
+│         │ Encryption: Optional edge TLS (ingress.tls)                   │
+│         │ Auth: None                                                    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (opt-in)                                                       │
+│                                                                         │
+│  [Ingress llm-d-inference-sim]  host: llm-d-inference-sim.local         │
+│  - 80/443 → Service llm-d-inference-sim 8001/TCP (ClusterIP)            │
+│         │                                                               │
+│         │ Port: 8001/TCP (Helm) or 8000/TCP (deploy/ NodePort)          │
+│         │ Protocol: HTTP (+ gRPC h2c)                                   │
+│         │ Encryption: None (TLS opt-in on HTTP only)                    │
+│         │ Auth: None                                                    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (no NetworkPolicy shipped; relies on deployer policy) │
+│                                                                         │
+│  In-cluster callers (all → 8000/TCP, HTTP, no encryption, no auth):     │
+│   - llm-d router / inference scheduler (EPP): inference requests        │
+│   - llm-d routing sidecar (P/D): GET /query (Mooncake emulation)        │
+│   - Prometheus / scheduler: GET /metrics                                │
+│   - gRPC clients: vllm.grpc.engine.VllmEngine (h2c, plaintext ALWAYS)   │
+│         │                                                               │
+│         ▼                                                               │
+│  [Service vllm-sim]  NodePort 8000/TCP → 8000   (deploy/, KIND)         │
+│  [Service llm-d-inference-sim]  ClusterIP 8001/TCP → 8001  (Helm)       │
+│         │                                                               │
+│         ▼                                                               │
+│  [vllm-sim Pod]                                                         │
+│  - Namespace: {test-namespace}                                          │
+│  - ServiceAccount: default (no K8s API access, no RBAC)                 │
+│  - Image: ghcr.io/llm-d/llm-d-inference-sim:<tag>                       │
+│    (distroless/static:nonroot, UID 65532, CGO_ENABLED=0)                │
+│  ┌───────────────────────────────────────────────────────────────────┐  │
+│  │ llm-d-inference-sim container                                     │  │
+│  │  Listener 8000/TCP (cmux)                                         │  │
+│  │   ├─ HTTP/1.1 → fasthttp: OpenAI/Anthropic/vLLM routes,           │  │
+│  │   │             /metrics, /health, /admin/config (GET+POST, open) │  │
+│  │   │             TLS 1.2+ opt-in (--ssl-certfile/--self-signed)    │  │
+│  │   └─ HTTP/2  → grpc.Server (no credentials) + reflection          │  │
+│  │                                                                   │  │
+│  │      │ Port: 8082/TCP (localhost)                                 │  │
+│  │      │ Protocol: HTTP  Encryption: None  Auth: None               │  │
+│  │      ▼                                                            │  │
+│  │ vllm-render native sidecar (vllm/vllm-openai-cpu:v0.34.0)         │  │
+│  │  - env HF_TOKEN (plain value in manifests)                        │  │
+│  └───────────────────────────────────────────────────────────────────┘  │
+│         │                                                               │
+│         │ Port: 5557/TCP (configurable --zmq-endpoint)                  │
+│         │ Protocol: ZMQ PUB/SUB, msgpack KV events                      │
+│         │ Encryption: None   Auth: None (topic kv@<ip>:<port>@<model>)  │
+│         ▼                                                               │
+│  [llm-d router KV indexer] or [zmq-listener debug pod 5557/TCP]         │
+│         │                                                               │
+│         │ Port: configurable (e.g. 5558/TCP) --kv-events-replay-endpoint│
+│         │ Protocol: ZMQ ROUTER (replay)  Encryption: None  Auth: None   │
+│         ▼                                                               │
+│  [vllm-sim ZMQ ROUTER replayer]                                         │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (egress)                                             │
+│                                                                         │
+│  [Dataset URL (e.g. huggingface.co)]  ← simulator (--dataset-url)       │
+│  - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS (Go defaults)        │
+│  - Auth: None                                                           │
+│                                                                         │
+│  [huggingface.co]  ← vllm-render sidecar, dataset-tool (offline CLI)    │
+│  - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS                      │
+│  - Auth: Bearer HF_TOKEN (optional for dataset-tool)                    │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRoles: none
+- Roles / RoleBindings: none
+- CRDs: none
+- The workload does not access the Kubernetes API (downward-API env vars only:
+  POD_NAME, POD_NAMESPACE, POD_IP).
+
+Authentication & Authorization:
+- All HTTP routes (incl. /admin/config live config patch): NONE
+- gRPC VllmEngine + reflection: NONE
+- /sleep, /wake_up, LoRA load/unload: gated only by config flags
+- No rate limiting.
+
+Service Mesh Configuration:
+- None shipped (no PeerAuthentication, AuthorizationPolicy, or NetworkPolicy).
+
+Secrets:
+- TLS cert/key files (--ssl-certfile/--ssl-keyfile) - file mount, operator-supplied,
+  hot-reloaded via fsnotify; or in-memory self-signed RSA-4096, 10-year validity
+- HF_TOKEN - plain env value in reference manifests (render sidecar, dataset-tool),
+  manual, no rotation
+
+Crypto / FIPS:
+- TLS: Go crypto/tls, MinVersion TLS 1.2, max TLS 1.3; cipher list includes
+  ChaCha20-Poly1305 (not FIPS-approved)
+- Build: CGO_ENABLED=0, static pure-Go crypto, distroless/static (no OpenSSL)
+  → would fail Konflux check-payload FIPS gate
+- gRPC and ZMQ traffic always unencrypted; gRPC stays plaintext even when HTTPS is on
+- FNV hashes for simulated token IDs / KV blocks (not security-relevant)

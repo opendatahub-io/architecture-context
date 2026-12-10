@@ -1,0 +1,178 @@
+KubeRay Operator (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/kuberay.md (commit e542c72, upstream KubeRay v1.7.1)
+Shipped artifact: quay.io/rhoai/odh-kuberay-operator-controller-rhel10 (ray-operator only)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Browser]                              [User / CodeFlare SDK / oc]          │
+│      │                                        │                              │
+│      │ Port: 443/TCP                          │ Port: 6443/TCP               │
+│      │ Protocol: HTTPS                        │ Protocol: HTTPS              │
+│      │ Encryption: TLS (Gateway)              │ Encryption: TLS 1.2+         │
+│      │ Auth: Platform OAuth/OIDC at Gateway   │ Auth: User bearer / OAuth    │
+│      ▼                                        ▼                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (namespace openshift-ingress)        CLUSTER CONTROL PLANE          │
+│                                                                              │
+│  [data-science-gateway]                       [Kubernetes API server]        │
+│  - Port: 443/TCP, TLS terminated              - 6443/TCP HTTPS               │
+│  - Auth enforced by platform Gateway stack    - Admission → webhook below    │
+│    (outside this repo)                        - RBAC for operator SA         │
+│  - HTTPRoute <ns>-<cluster> (platform ns)          │                         │
+│    path prefix /ray/<ns>/<cluster>                 │ Port: 443/TCP → 9443    │
+│    cross-ns backend via ReferenceGrant             │ Protocol: HTTPS         │
+│      │                                             │ Encryption: TLS         │
+│      │ Port: 8265/TCP                              │   (cluster TLS profile) │
+│      │ Protocol: HTTP                              │ Auth: API server client │
+│      │ Encryption: NONE (plaintext)                │   (cert-manager CA      │
+│      │ Auth: none; NetworkPolicy admits            │    bundle injected)     │
+│      │   Gateway pods only on dashboard port       ▼                         │
+│      │                                                                       │
+├──────┼───────────────────────────────────────────────────────────────────────┤
+│      │  PLATFORM NAMESPACE (redhat-ods-applications; opendatahub in ODH)     │
+│      │                                                                       │
+│      │  [kuberay-operator Pod]                                               │
+│      │  - Deployment replicas: 1, strategy Recreate, leader election         │
+│      │    (lease ray-operator-leader)                                        │
+│      │  - ServiceAccount: kuberay-operator                                   │
+│      │  - SCC: run-as-ray-user (UID 1000, drop ALL, no priv-esc,             │
+│      │    seccomp runtime/default); image runs as UID 65532                  │
+│      │  - Listeners:                                                         │
+│      │      9443/TCP HTTPS  admission webhooks (Service kuberay-webhook-     │
+│      │                      service 443→9443), cert kuberay-webhook-         │
+│      │                      server-cert (cert-manager)                       │
+│      │      8443/TCP HTTPS  /metrics via Service kuberay-operator            │
+│      │                      (service-CA cert kuberay-operator-metrics-tls;   │
+│      │                      Bearer → TokenReview + SubjectAccessReview)      │
+│      │                      !! binary default bind is :8080, overlay sets    │
+│      │                      no --metrics-addr: possible port mismatch        │
+│      │      8082/TCP HTTP   /healthz, /readyz (no auth)                      │
+│      │  - TLS: cluster APIServer TLS profile; fallback TLS 1.2+ GCM/         │
+│      │    ChaCha20; CBC/3DES/RC4 always refused; restart on profile change   │
+│      │  - Operator NetworkPolicy kuberay-operator-allow-metrics-traffic:     │
+│      │    8443 from monitoring namespaces; 8082 and 9443 port-only           │
+│      │         │                                                             │
+│      │         │ Egress A: Port 6443/TCP HTTPS/WSS, TLS 1.2+, SA token       │
+│      │         │   → Kubernetes API (all reconciliation)                     │
+│      │         │ Egress B: Port 8265/TCP HTTP, NO encryption, NO auth        │
+│      │         │   → <cluster>-head-svc (job submit/status, Serve deploy)    │
+│      │         │   (or via kube-apiserver service proxy if                   │
+│      │         │    --use-kubernetes-proxy)                                  │
+│      │         │ Egress C: Port 8000/TCP HTTP, NO encryption, NO auth        │
+│      │         │   → Ray Serve proxy Pod IP (health)                         │
+│      ▼         ▼                                                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (user data science project)                                │
+│                                                                              │
+│  NetworkPolicy (per RayCluster, platform profile): DENY-ALL INGRESS + allow: │
+│    - same-namespace pods (empty podSelector) → 8265, 10001   [TODO: broad]   │
+│    - RayJob submitter pods (ray.io/originated-from-crd=RayJob) → 8265        │
+│    - kuberay-operator pods (platform ns) → dashboard                         │
+│    - Gateway pods (openshift-ingress) → dashboard port only                  │
+│    - MONITORING_NAMESPACE → metrics (only when env set)                      │
+│    - 8443 from ANY source (kube-rbac-proxy compat)           [TODO: broad]   │
+│    - No egress restrictions                                                  │
+│                                                                              │
+│  [<cluster>-head-svc]  ClusterIP                                             │
+│    8265 dashboard HTTP (plaintext) | 10001 client gRPC | 6379 GCS gRPC       │
+│    8080 metrics HTTP | 8000 serve HTTP                                       │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [Ray head Pod]                                                              │
+│  - kube-rbac-proxy sidecar :8443 HTTPS (cluster TLS profile)                 │
+│    Auth: Bearer → SAR "get services/<cluster>-head-svc"                      │
+│    Upstream http://127.0.0.1:<dashboard-port>; caller "not established"      │
+│         ▲                                                                    │
+│         │ Port: 6379/TCP  Protocol: gRPC                                     │
+│         │ Encryption: mTLS (cert-manager leaf certs, 90d)                    │
+│         │ Auth: mTLS client cert                                             │
+│  [Ray worker Pods]                                                           │
+│                                                                              │
+│  [RayJob submitter Pod] ── 8265/TCP HTTP, no encryption, no auth ──▶ head    │
+│  [Workbench / other pods] ── 8265, 10001 HTTP/gRPC, no auth ──▶ head         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING (openshift-monitoring / openshift-user-workload-monitoring /     │
+│              redhat-ods-monitoring)                                          │
+│                                                                              │
+│  [Prometheus]                                                                │
+│   → kuberay-operator Service 8443/TCP HTTPS (service-CA),                    │
+│     Bearer → TokenReview/SAR                                                 │
+│   → Ray head/worker 8080/TCP HTTP, NO encryption, NO auth (PodMonitor        │
+│     <cluster>-podmonitor)                                                    │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Admission Webhooks (RHOAI overlay):
+- mraycluster.kb.io (Mutating, failurePolicy Fail) - ray.io/v1 RayCluster CREATE/UPDATE
+  On OpenShift: annotation odh.ray.io/secure-trusted-network=true,
+  spec.tlsOptions.enabled=true, platform deny-all NetworkPolicy, enableIngress=false
+- vraycluster.kb.io (Validating, failurePolicy Fail) - ray.io/v1 RayCluster CREATE/UPDATE
+  Rejects external managedBy, requires DenyAllIngress, forbids custom egress or
+  extra ingress rules, requires platform rules, checks custom ports on head container
+- vrayjob.kb.io / vrayservice.kb.io: handlers registered in code but NOT configured
+  by the RHOAI overlay (RayJob/RayService validated only in reconcilers)
+
+RBAC Summary:
+- ClusterRole: kuberay-operator (ClusterRoleBinding → SA kuberay-operator)
+  - "" : configmaps, pvcs, pods/status, serviceaccounts, services - full CRUD
+  - "" : pods - full CRUD + deletecollection
+  - "" : secrets - create, delete, get, list, update, watch (CLUSTER-WIDE)
+  - "" : pods/proxy, services/status - get, patch, update; services/proxy - create, get, patch, update
+  - apps: deployments - get, list, patch, update, watch
+  - authentication.k8s.io tokenreviews, authorization.k8s.io subjectaccessreviews - create
+  - batch: jobs - full CRUD
+  - cert-manager.io: certificates (create, get, list, update, watch), issuers (create, get, list, watch)
+  - coordination.k8s.io: leases; discovery.k8s.io: endpointslices; events.k8s.io: events
+  - networking.k8s.io: ingresses (CRUD), networkpolicies (CRUD), ingressclasses (read)
+  - gateway.networking.k8s.io: gateways, httproutes, referencegrants - CRUD
+  - monitoring.coreos.com: podmonitors - CRUD
+  - operator.openshift.io: kubeapiservers - read
+  - ray.io: rayclusters, rayjobs, rayservices, raycronjobs (+ /status, /finalizers)
+  - rbac.authorization.k8s.io: roles, rolebindings - CRUD (CLUSTER-WIDE);
+    clusterroles, clusterrolebindings - read
+  - route.openshift.io: routes - CRUD
+- ClusterRole: kuberay-operator-configmap (ClusterRoleBinding; subject ns
+  redhat-ods-applications hardcoded) - configmaps CRUD
+- ClusterRole: kuberay-operator-gateway-api (ClusterRoleBinding; subject ns
+  redhat-ods-applications hardcoded) - gateways read; httproutes, referencegrants CRUD
+- ClusterRole: kuberay-tls-profile-role (ClusterRoleBinding; subject ns opendatahub)
+  - config.openshift.io apiservers - get, list, watch
+- Role: kuberay-operator-leader-election (operator namespace) - configmaps, events, leases
+- User-facing: kuberay-edit-role, kuberay-view-role, ray{job,service,cronjob}-{editor,viewer}-role
+- Runtime: per-RayCluster autoscaler / auth Roles and RoleBindings in user namespace
+
+Secrets:
+- kuberay-webhook-server-cert (kubernetes.io/tls) - webhook serving cert,
+  cert-manager selfsigned-issuer → serving-cert, auto-rotated, CA injected via
+  cert-manager.io/inject-ca-from
+- kuberay-operator-metrics-tls (kubernetes.io/tls) - metrics HTTPS cert, OpenShift
+  service-CA, auto-rotated; self-signed fallback if not mounted
+- Per-RayCluster CA secret (kubernetes.io/tls, UID-suffixed) - Ray mTLS root CA,
+  RSA 4096, ~10y, renewed 30d before expiry, cert-manager. Lives in tenant namespace
+  (readable by namespace secret readers)
+- Per-RayCluster head/worker TLS secrets (kubernetes.io/tls) - Ray gRPC mTLS leaf
+  certs, 90d, renew 15d before expiry, SANs include Pod IPs. Ray pods keep old certs
+  until restarted
+- Ray token-auth secrets (Opaque) - upstream Ray token authentication, not rotated
+
+Service Mesh Configuration:
+- None. KubeRay does not use Istio sidecars. Ray-internal gRPC is protected by Ray
+  TLS (spec.tlsOptions) with cert-manager PKI; isolation is by Kubernetes NetworkPolicy.
+
+FIPS / Crypto:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime -tags strictfipsruntime,
+  UBI 10 minimal (OpenSSL), dynamic linking, hermetic Konflux build, digest-pinned
+- ChaCha20-Poly1305 in fallback cipher list (not FIPS-approved; expected to be dropped
+  under strict FIPS runtime). SHA-1 used only for non-security pod-template hashing.
+
+Known Risks:
+1. Operator → Ray dashboard (8265) and Serve proxy (8000) traffic is plaintext HTTP
+   with no authentication; Ray mTLS covers only GCS/raylet gRPC.
+2. Gateway → head-svc 8265 hop is plaintext.
+3. Same-namespace pods can reach dashboard 8265 and client 10001 without auth;
+   8443 open to any source.
+4. Possible metrics port mismatch (Service 8443 vs binary bind :8080).
+5. Broad cluster-wide operator privileges (secrets, roles, rolebindings,
+   networkpolicies); single SA compromise affects all tenants.
+6. RayJob/RayService validating webhooks not deployed in RHOAI.
+7. Single replica, no HA configuration.

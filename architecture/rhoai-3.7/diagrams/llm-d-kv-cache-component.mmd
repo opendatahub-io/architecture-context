@@ -1,0 +1,70 @@
+graph TB
+    subgraph Fleet["vLLM fleet (inference pool namespace)"]
+        VLLM["vLLM model server pods<br/>ZMQ PUB topic kv@podIP@model"]
+        FSBackend["llmd_fs_backend connector<br/>vLLM OffloadingConnector wheel<br/>final release 0.23, upstreamed"]
+        VLLM -.->|"loads"| FSBackend
+    end
+
+    subgraph KVCM["kv-cache-manager pod (examples/kv_events/online)"]
+        Sub["pkg/kvevents<br/>ZMQ SUB tcp://*:5557<br/>msgpack decode, dedup"]
+        Pool["kvevents.Pool<br/>POOL_CONCURRENCY workers (default 4)<br/>sharded by FNV-32a of pod"]
+        Index["pkg/kvcache/kvblock Index<br/>in-memory LRU / cost-aware ristretto / Redis"]
+        TokProc["Token processor<br/>FNV-64a chained block hashing"]
+        Indexer["pkg/kvcache Indexer + KVBlockScorer<br/>tier weights GPU 1.0, CPU 0.8"]
+        TokPool["pkg/tokenization<br/>Tokenizer pool + UDS gRPC client"]
+        HTTP["HTTP API :8080<br/>/score_completions<br/>/score_chat_completions<br/>/metrics"]
+        UDS["UDS tokenizer sidecar (Python, optional)<br/>gRPC TokenizationService<br/>/tmp/tokenizer/tokenizer-uds.socket<br/>/healthz :8082"]
+
+        Sub -->|"events"| Pool
+        Pool -->|"BlockStored / BlockRemoved"| Index
+        HTTP -->|"GetPodScores"| Indexer
+        Indexer -->|"tokenize prompt"| TokPool
+        TokPool -->|"gRPC over UDS"| UDS
+        Indexer -->|"block keys"| TokProc
+        Indexer -->|"lookup"| Index
+    end
+
+    subgraph Evictor["PVC Evictor Deployment (Python)"]
+        PVCE["pvc-evictor<br/>crawls PVC, deletes cold files"]
+    end
+
+    PVC[("KV-cache offload PVC")]
+    Redis[("Redis / Valkey<br/>optional shared index")]
+    Scheduler["llm-d-router / inference scheduler"]
+    HF["Hugging Face Hub"]
+    Prom["Prometheus"]
+
+    VLLM -->|"KV events ZMQ 5557/TCP"| Sub
+    FSBackend -->|"writes KV blocks"| PVC
+    PVCE -->|"deletes files"| PVC
+    PVCE -.->|"BlockRemoved ZMQ PUB (optional)"| Sub
+    Scheduler -->|"HTTP 8080 score request"| HTTP
+    Scheduler -.->|"Go library import (indexer moved to llm-d-router)"| Indexer
+    Index -.->|"RESP/TCP, TLS if rediss://"| Redis
+    TokPool -->|"tokenizer download HTTPS 443"| HF
+    UDS -->|"tokenizer download HTTPS 443"| HF
+    Prom -->|"scrape /metrics"| HTTP
+
+    subgraph Examples["Examples only (not in shipped image)"]
+        IdxSvc["kv_cache_index_service<br/>gRPC IndexerService :50051"]
+        PodRec["pod_reconciler<br/>controller-runtime Pod watch"]
+    end
+
+    style Sub fill:#4a90e2,color:#fff
+    style Pool fill:#4a90e2,color:#fff
+    style Index fill:#4a90e2,color:#fff
+    style TokProc fill:#4a90e2,color:#fff
+    style Indexer fill:#4a90e2,color:#fff
+    style TokPool fill:#4a90e2,color:#fff
+    style HTTP fill:#4a90e2,color:#fff
+    style UDS fill:#4a90e2,color:#fff
+    style PVCE fill:#4a90e2,color:#fff
+    style FSBackend fill:#4a90e2,color:#fff
+    style VLLM fill:#7ed321
+    style Scheduler fill:#7ed321
+    style Redis fill:#e8e8e8
+    style HF fill:#e8e8e8
+    style Prom fill:#e8e8e8
+    style PVC fill:#f5a623
+    style IdxSvc fill:#f9f9f9,stroke:#999,stroke-dasharray: 5 5
+    style PodRec fill:#f9f9f9,stroke:#999,stroke-dasharray: 5 5

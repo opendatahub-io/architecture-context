@@ -1,0 +1,170 @@
+praxis-ai-grid-operator (AI Grid Network / AGN) - Security Network Diagram
+Source: architecture/rhoai-3.7/praxis-ai-grid-operator.md (commit e8bcc2d, branch rhoai-3.7)
+Status: Technical Preview. Variant shown: OpenShift overlay (deploy/overlays/openshift/)
+No Route, Ingress, Gateway API or HTTPRoute resources are shipped. Cross-site reachability
+uses LoadBalancer Services (internal cloud LBs on AWS NLB / Azure / GCP).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                         │
+│                                                                               │
+│  [Inference Client]                     [Provider Admin]                      │
+│        │ Port: gateway listener (8080)        │ Port: 8443/TCP                │
+│        │ Protocol: HTTPS                      │ Protocol: HTTPS               │
+│        │ Encryption: TLS                      │ Encryption: TLS               │
+│        │ Auth: Praxis API key / JWT           │ Auth: Bearer grid-admin token │
+│        ▼                                      │  (TokenReview aud             │
+│                                               │   grid-enrollment + SAR on    │
+│                                               │   grid.praxis.fast/           │
+│                                               │   enrollmenttokens)           │
+│                                               ▼   → see HUB zone              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  SITE CLUSTER - namespace grid-system (one operator per site)                 │
+│                                                                               │
+│  [grid-gateway]  image odh-praxis-ai-grid-gateway-rhel9                       │
+│  - Praxis 0.8.0 / Pingora, built with CARGO_FEATURES=fips,policy-jwt-fips     │
+│  - Loads routing overlay ConfigMap (Secret refs only, never token bytes)      │
+│  - Keeps last-known-good overlay snapshot                                     │
+│        │                                                                      │
+│        │ Port: provider gateway listener     Protocol: HTTPS                  │
+│        │ Encryption: mTLS gateway-to-gateway                                  │
+│        │ Auth: SPIFFE site certificate chained to grid CA                     │
+│        ▼  → PEER SITES zone (provider gateway)                                │
+│                                                                               │
+│  [grid-operator]  image odh-praxis-ai-grid-operator-rhel9                     │
+│  - SA: grid-operator; 1 replica; leader election via Lease grid-operator      │
+│  - UID 65532, non-root, read-only rootfs, drop ALL, seccomp RuntimeDefault    │
+│  - No resource requests/limits                                                │
+│  - Crypto: rustls + ring, RustCrypto AES-GCM (default build, NOT FIPS)        │
+│  - Listeners:                                                                 │
+│      9090/TCP HTTPS  /healthz /readyz /metrics  (service-CA cert, no app auth)│
+│      7946/UDP SWIM   AES-256-GCM shared mesh key, optional ECDSA P-256 signed │
+│      9091/TCP HTTPS  /v1/site/signals  mTLS grid-CA client cert (poll mode)   │
+│                                                                               │
+│  Services:                                                                    │
+│  - grid-operator-metrics  ClusterIP     9090/TCP  HTTPS TLS1.2+  internal     │
+│  - grid-operator-swim     LoadBalancer  7946/UDP  SWIM AES-256-GCM            │
+│      externalTrafficPolicy: Local, publishNotReadyAddresses                   │
+│      leader-only via EndpointSlice grid-operator-swim-holder                  │
+│  - grid-operator-signals  LoadBalancer  9091/TCP  HTTPS mTLS  (selectorless)  │
+│      leader-only via EndpointSlice grid-operator-signals-holder               │
+│  - grid-gateway           chart-defined           HTTPS mTLS                  │
+│  NOTE: operator never becomes ready without a LoadBalancer provider.          │
+│                                                                               │
+│  NetworkPolicy (OpenShift): metrics port ingress only from                    │
+│    openshift-monitoring, openshift-user-workload-monitoring, helm-test pods.  │
+│    SWIM and signals ports are admitted from ANY source.                       │
+│        │                                                                      │
+│        │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS (rustls/ring)        │
+│        │ Auth: ServiceAccount token                                           │
+│        ▼                                                                      │
+│  [Site Kubernetes API]  watch CRDs; write ConfigMaps, Secrets, EndpointSlices,│
+│                         Leases, Events; TokenRequest; patch grid-gateway      │
+│                                                                               │
+│  [OpenShift Monitoring] ──► 9090/TCP HTTPS (service CA) via ServiceMonitor    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  PEER SITES (other clusters, reached over internal cloud LBs)                 │
+│                                                                               │
+│  [Peer grid-operators]                                                        │
+│    ◄──► 7946/UDP  SWIM  AES-256-GCM shared key                                │
+│         Auth: mesh key; optional ECDSA P-256 signed state                     │
+│         (peerTrust.signedState: enforce fails closed; unauthenticated packets │
+│          dropped). Known gap: without enforce, a broadcast is not bound to a  │
+│          site identity (praxis-proxy/grid#75).                                │
+│    ◄──► 9091/TCP  HTTPS  mTLS (TLS 1.2+, EMS required, resumption disabled)   │
+│         Auth: site certificates chained to grid CA (SPIFFE)                   │
+│                                                                               │
+│  [Peer provider gateways]  ◄── HTTPS mTLS from grid-gateway                   │
+│         Re-authorize requests, strip untrusted headers, inject credentials    │
+│         │                                                                     │
+│         │ Port: backend   Protocol: HTTP(S)   Encryption: optional TLS        │
+│         │ Auth: provider-owned credential (mounted only at provider gateway)  │
+│         ▼                                                                     │
+│  [Private inference backends]                                                 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  HUB CLUSTER (optional - enrollment service)                                  │
+│                                                                               │
+│  [enrollment]  image odh-praxis-ai-grid-enrollment-rhel9 (--features sar,     │
+│                bootstrap; default tls-rustls/ring retained → NOT FIPS)        │
+│  - 8443/TCP HTTPS; server cert reloaded every 60s; holds grid CA key          │
+│  - Reached by grid-operator:                                                  │
+│      POST /v1alpha1/enrollments  CA-pinned TLS, single-use invite token       │
+│      POST /v1alpha1/rotations    current site certificate                     │
+│         │                                                                     │
+│         │ Port: 5432/TCP  Protocol: Postgres  Encryption: TLS verify-full     │
+│         │ Auth: password (SCRAM) or client cert                               │
+│         ▼                                                                     │
+│  [PostgreSQL]  invite hashes, enrollment + audit records                      │
+│         │                                                                     │
+│  [Hub Kubernetes API] ◄── 443/TCP HTTPS, SA token (system:auth-delegator)     │
+│         TokenReview, SubjectAccessReview, CSR record                          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  PROVIDER BACKENDS (egress from grid-operator)                                │
+│                                                                               │
+│  [Inference / MCP / A2A endpoints, llm-d EPP]                                 │
+│  - Port: provider-defined   Protocol: HTTP(S)                                 │
+│  - Encryption: optional TLS/mTLS (system roots or configured CA,              │
+│    no insecureSkipVerify option)                                              │
+│  - Auth: Secret-referenced credentials; metrics scrape uses a 600s            │
+│    TokenRequest token for SA grid-operator-metrics-scraper (get /metrics only)│
+│  - Purpose: health, GET /v1/models, MCP tools/list, Prometheus metrics        │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (SA grid-operator unless noted):
+- ClusterRole grid-operator-crd (ClusterRoleBinding)
+  - grid.praxis.fast: agenttoolproviders, gridnetworks, inferenceproviders → get, list, watch, patch
+  - grid.praxis.fast: gridnetworks → create
+  - grid.praxis.fast: gridsites → get, list, watch, patch, create, update, delete
+  - grid.praxis.fast: */status → get, patch
+- ClusterRole grid-operator-resources (RoleBinding in grid-system)
+  - core secrets → get, create, patch
+  - core configmaps → get, create, patch, update; grid-operator-local-records → delete
+  - core services (grid-gateway, grid-operator-swim, grid-operator-signals) → get
+  - apps deployments (grid-gateway) → get, patch
+  - events.k8s.io events → create, patch
+- Role grid-operator-leader-election
+  - coordination.k8s.io leases → create; get, update (grid-operator)
+  - core pods → get, list
+  - core services, endpoints (-signals, -swim) → get; endpoints get, delete
+  - discovery.k8s.io endpointslices → create, list, delete (VAP-guarded); get, update (*-holder)
+  - discovery.k8s.io endpointslices/restricted → create (required on OpenShift)
+- Role grid-operator-metrics-scraper-token: serviceaccounts/token (grid-operator-metrics-scraper) → create
+- Role grid-operator-operator-config: configmaps (grid-operator-config) → get, list, watch
+- ClusterRole grid-operator-metrics-scraper (SA grid-operator-metrics-scraper): nonResourceURL /metrics → get
+- ClusterRole grid-operator-crd-a2a: agenttoagentproviders (experimental, opt-in only)
+
+Admission Guards (ValidatingAdmissionPolicy, failurePolicy: Fail, K8s >= 1.30 / OCP >= 4.17):
+- grid-operator-endpointslice-cleanup: operator SA may delete only controller-managed
+  EndpointSlices of its own two Services
+- grid-operator-protect-config: operator SA may not UPDATE grid-operator-config
+
+Service Mesh Configuration:
+- None. No Istio/service mesh dependency. Encryption is application-level
+  (SWIM AES-256-GCM, grid-CA mTLS, service-CA TLS for metrics).
+
+Secrets:
+- grid-site-identity (Opaque/TLS) - site key (generated locally) + grid-CA-signed cert;
+  renewed at 2/3 of lifetime (180d default); grid-gateway Deployment rolled after renewal
+- grid-operator-metrics-tls (kubernetes.io/tls) - OpenShift service CA; reloaded on rotation
+- Invite Secret (site.inviteSecretRef) - single-use token, <= 7 days, provided out of band
+- CA bundle (site.signerEndpoint.caBundleRef, e.g. grid-ca-bundle) - pinned grid CA; manual
+- SWIM key (GridNetwork.spec.tls.swimKeySecretRef, e.g. grid-swim-key) - 32 raw bytes or
+  64 hex; shared AES-256-GCM key; no rotation
+- Provider credential Secrets - final-hop credentials, mounted only in provider gateways
+- Enrollment CA / TLS / DB Secrets - grid CA key, server cert (reloaded 60s), Postgres URL
+
+Crypto / FIPS (most important finding):
+- grid-operator: Konflux build uses default features (tls-rustls) → rustls + ring provider,
+  RustCrypto aes-gcm/sha2 for SWIM. NOT FIPS-validated. grid-fips self-check not linked.
+- enrollment: --features sar,bootstrap keeps tls-rustls/ring → NOT FIPS-validated.
+- grid-gateway: fips,policy-jwt-fips → system OpenSSL.
+- Upstream Containerfile.fips (--no-default-features --features fips) is not used by Konflux.
+- Runtime base: ubi-minimal-pqc 9.8 (digest-pinned), but operator/enrollment crypto is outside
+  the OpenSSL FIPS boundary.
+- sqlx-postgres links sha2/md-5 for SCRAM/MD5 even under fips; use client-cert DB auth for FIPS.
+
+Multi-Tenancy / Isolation Gaps:
+- Tenant boundary is the site; one operator serves exactly one GridNetwork (Tech Preview).
+- Shared SWIM key does not bind broadcasts to a site unless signedState: enforce.
+- SWIM and signals ports open to any source in the NetworkPolicy.
+- Unscoped secret/configmap create/patch in the operator namespace.
+- Cluster-scoped CRDs: any principal with CRD write can declare providers.

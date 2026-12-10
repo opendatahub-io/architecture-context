@@ -1,0 +1,139 @@
+kueue-operator — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/kueue-operator.md
+Repo: openshift/kueue-operator @ fce2cbaf (release-4.22), bundle 1.0.0, operand Kueue 0.11.z
+
+No Routes, Ingresses or Gateway resources are created. All traffic is in-cluster.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  USERS (authenticated by kube-apiserver)                                │
+│                                                                         │
+│  [Cluster Admin / RHOAI operator]        [User / Dashboard / SDK]       │
+│   creates Kueue/cluster                   creates jobs with             │
+│                                           kueue.x-k8s.io/queue-name     │
+│         │                                        │                      │
+│         │ Port: 6443/TCP                         │ Port: 6443/TCP       │
+│         │ Protocol: HTTPS                        │ Protocol: HTTPS      │
+│         │ Encryption: TLS 1.2+                   │ Encryption: TLS 1.2+ │
+│         │ Auth: User / SA token                  │ Auth: Bearer token   │
+│         ▼                                        ▼                      │
+├─────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                  │
+│                                                                         │
+│  [kube-apiserver]  6443/TCP, RBAC enforcement                           │
+│         │                                                               │
+│         │ Admission webhooks (only for enabled frameworks)              │
+│         │ Service: kueue-webhook-service 443/TCP → 9443/TCP             │
+│         │ Protocol: HTTPS (AdmissionReview POST)                        │
+│         │ Encryption: TLS, cert-manager cert, CA injected via           │
+│         │             cert-manager.io/inject-ca-from                    │
+│         │ Auth: kube-apiserver admission (CA bundle)                    │
+│         │ failurePolicy: Fail                                           │
+│         │ namespaceSelector: kueue.openshift.io/managed In [true],      │
+│         │   excludes kube-system and openshift-kueue-operator           │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: openshift-kueue-operator                                    │
+│  NetworkPolicies on app.openshift.io/name=kueue (operator + operand):   │
+│    deny-all; egress TCP 6443 + openshift-dns only                       │
+│                                                                         │
+│  [kueue-controller-manager]  (operand, 2 replicas)                      │
+│  - ServiceAccount: kueue-controller-manager                             │
+│  - Image: registry.redhat.io/kueue/kueue-rhel9                          │
+│  - runAsNonRoot, readOnlyRootFilesystem, seccomp RuntimeDefault,        │
+│    drop ALL caps, priorityClass system-cluster-critical                 │
+│  - 9443/TCP HTTPS webhook   (ingress only from openshift-kube-apiserver)│
+│  - 8443/TCP HTTPS metrics   (ingress from any source; authn required)   │
+│  - 8082/TCP HTTPS visibility (ingress from any; DORMANT: no APIService, │
+│                               VisibilityOnDemand=false)                 │
+│  - 8081/TCP HTTP  /healthz /readyz (no auth)                            │
+│         │                                                               │
+│         │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+         │
+│         │ Auth: SA token (kueue-manager-role)                           │
+│         │ Purpose: create Workloads, suspend/unsuspend jobs             │
+│         ▼  → kube-apiserver                                             │
+│                                                                         │
+│  [openshift-kueue-operator]  (2 replicas, OLM-managed)                  │
+│  - ServiceAccount: openshift-kueue-operator                             │
+│  - Image: registry.redhat.io/kueue/kueue-rhel9-operator                 │
+│  - 60000/TCP metrics (declared in CSV; library-go serving cert)         │
+│         │                                                               │
+│         │ Port: 6443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+         │
+│         │ Auth: SA token (openshift-kueue-operator ClusterRole)         │
+│         │ Purpose: apply all operand resources, update Kueue.status     │
+│         ▼  → kube-apiserver                                             │
+│                                                                         │
+│  Egress (both pods): openshift-dns 53/TCP+UDP, no encryption, no auth   │
+├─────────────────────────────────────────────────────────────────────────┤
+│  PLATFORM SERVICES                                                      │
+│                                                                         │
+│  [openshift-monitoring / prometheus-k8s]                                │
+│         │ Port: 8443/TCP (kueue-controller-manager-metrics-service)     │
+│         │ Protocol: HTTPS, every 30s via ServiceMonitor                 │
+│         │ Encryption: TLS, server cert verified against                 │
+│         │   metrics-server-cert CA (InsecureSkipVerify=false,           │
+│         │   explicit serverName), client cert presented                 │
+│         │ Auth: Bearer token (SA token file) + TokenReview/SAR          │
+│         ▼  → kueue-controller-manager :8443                             │
+│                                                                         │
+│  [cert-manager]  (hard runtime prerequisite)                            │
+│  - Self-signed Issuer "selfsigned" → Certificates webhook-cert,         │
+│    metrics-certs                                                        │
+│  - Writes TLS secrets and injects CA into webhooks/CRDs via             │
+│    kube-apiserver 6443/TCP HTTPS (cert-manager SA)                      │
+└─────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: openshift-kueue-operator (SA openshift-kueue-operator/openshift-kueue-operator)
+  - rbac.authorization.k8s.io: clusterroles, clusterrolebindings, roles, rolebindings
+    Verbs: bind, escalate, create, delete, deletecollection, get, list, patch, update, watch
+  - apiextensions.k8s.io customresourcedefinitions; admissionregistration.k8s.io
+    mutating/validatingwebhookconfigurations: full CRUD
+  - core configmaps, events, pods, secrets, serviceaccounts, services; apps deployments,
+    replicasets: full CRUD
+  - cert-manager.io certificates, issuers; monitoring.coreos.com servicemonitors: CRUD
+  - kueue.openshift.io kueues(/status,/finalizers); coordination.k8s.io leases: full CRUD
+  - config.openshift.io apiservers, infrastructures: get, list, watch
+- Role: openshift-kueue-operator-networking (ns openshift-kueue-operator)
+  - networking.k8s.io networkpolicies: create, delete, get, list, patch, update, watch
+- ClusterRole: kueue-manager-role (SA openshift-kueue-operator/kueue-controller-manager)
+  - core secrets: get, list, update, watch  (CLUSTER-WIDE; broad given internal cert mgmt is off)
+  - core pods: delete, get, list, patch, update, watch
+  - batch jobs, jobset.x-k8s.io, kubeflow.org (*jobs), ray.io, workload.codeflare.dev
+    appwrappers: get, list, patch, update, watch (+ status, finalizers)
+  - kueue.x-k8s.io queues/workloads/admissionchecks: full CRUD
+  - admissionregistration.k8s.io webhook configurations: get, list, update, watch
+  - autoscaling.x-k8s.io provisioningrequests: CRUD
+- ClusterRole: kueue-proxy-role — tokenreviews, subjectaccessreviews: create
+- ClusterRole: kueue-metrics-reader — nonResourceURL /metrics: get
+- ClusterRole: kueue-openshift-roles — config.openshift.io infrastructures, apiservers: get, list, watch
+- Role: kueue-leader-election-role — configmaps, leases: CRUD; events: create, patch
+- Role: prometheus-k8s (bound to openshift-monitoring/prometheus-k8s) — endpoints, pods,
+  services, ingresses: get, list, watch
+- Aggregated user roles (OLM bundle): kueue-batch-admin-role, kueue-batch-user-role
+- Embedded but NOT applied: kueue-metrics-auth-rolebinding,
+  kueue-visibility-server-auth-reader (kube-system)
+
+Admission Control:
+- MutatingWebhookConfiguration (17 webhooks) and ValidatingWebhookConfiguration (18 webhooks)
+  - failurePolicy: Fail → operand outage blocks workload creation in opted-in namespaces
+  - Pruned to frameworks in Kueue.spec.config.integrations.frameworks
+  - RISK (plausible): core Kueue webhooks (clusterqueue, resourceflavor, cohort, workload)
+    are mapped to keys that can never match the frameworks enum, so they appear to be dropped
+
+Secrets:
+- kueue-webhook-server-cert (kubernetes.io/tls) - webhook serving cert, DNS
+  kueue-webhook-service.<ns>.svc, cert-manager Certificate webhook-cert, auto-renewed
+- metrics-server-cert (kubernetes.io/tls) - metrics serving cert, also ServiceMonitor
+  CA/client cert, cert-manager Certificate metrics-certs, auto-renewed
+- ServiceAccount tokens (projected) - API auth for operator, operand, Prometheus
+
+Crypto / FIPS:
+- Operator built with -tags strictfipsruntime on openshift-golang-builder rhel_9_1.23,
+  ubi9-minimal base (OpenSSL); CSV fips-compliant: "true"
+- No custom tls.Config; CSV tls-profiles: "false" (cluster TLS security profile not honored)
+- Embedded but unapplied apiservice.yaml has insecureSkipTLSVerify: true
+
+Known Risks:
+- NetworkPolicy ordering: deny-all could apply before allow-egress-api and cut off the
+  operator's own API access (TODO in target_config_reconciler.go:901-912)
+- Metrics and visibility ingress allowed from any namespace (metrics still require authn)

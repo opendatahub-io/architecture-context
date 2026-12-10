@@ -1,0 +1,127 @@
+llm-d-routing-sidecar - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-routing-sidecar.md
+
+NOTE: This repository is deprecated. RHOAI 3.7 ships the image odh-llm-d-routing-sidecar
+built from llm-d-router (cmd/pd-sidecar). This diagram describes the predecessor
+implementation, whose port contract (8000 -> 8001), /health probe and header protocol
+carried over to the shipped product.
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  PLATFORM INGRESS (KServe-managed; NOT created by this repository)          │
+│                                                                             │
+│  [Client] -> [Gateway API HTTPRoute / Istio Gateway]                        │
+│              - AuthN/AuthZ: Kuadrant AuthPolicy (upstream of sidecar)       │
+│         │                                                                   │
+│         ▼                                                                   │
+│  [llm-d EPP / Inference Scheduler]                                          │
+│  - Picks decode pod + prefill pod                                           │
+│  - Sets header x-prefiller-host-port (client-controllable unless stripped)  │
+│         │                                                                   │
+│         │ Port: 8000/TCP                                                    │
+│         │ Protocol: HTTPS (default, -secure-proxy=true) / HTTP              │
+│         │ Encryption: TLS 1.2+ (ECDHE AES-GCM / ChaCha20 suites)            │
+│         │   DestinationRule InsecureSkipVerify=true in P/D mode             │
+│         │   (sidecar cannot hot-reload certs)                               │
+│         │ Auth: None in sidecar                                             │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  MODEL NAMESPACE - vLLM DECODE POD (shared network namespace)               │
+│                                                                             │
+│  [llm-d-routing-sidecar]  (native sidecar init container, restartPolicy:    │
+│                            Always)                                          │
+│  - Listen: 8000/TCP  (GET /health, POST /v1/chat/completions,               │
+│                       POST /v1/completions, / passthrough)                  │
+│  - Server cert: mounted tls.crt/tls.key (-cert-path) or self-signed         │
+│                 RSA-4096, 10-year, no SANs, regenerated per start           │
+│  - Image UID: 65532, base ubi9/ubi-micro:latest                             │
+│  - SSRF allowlist: OFF by default; when on, prefill host must be a pod      │
+│    IP/name in the configured InferencePool (port not checked) -> else 403   │
+│         │                                         │                         │
+│         │ Port: 8001/TCP (localhost)              │ Port: header-specified  │
+│         │ Protocol: HTTP (HTTPS opt-in            │   (e.g. 8000/TCP)       │
+│         │   -decoder-use-tls)                     │ Protocol: HTTP (HTTPS   │
+│         │ Encryption: None default; TLS 1.2+      │   opt-in                │
+│         │   optional, verify skippable            │   -prefiller-use-tls)   │
+│         │ Auth: None                              │ Encryption: None        │
+│         ▼                                         │   default; TLS 1.2+ opt │
+│  [vLLM Decoder]  localhost:8001                   │ Auth: None              │
+│         │                                         │ Body: max_tokens=1,     │
+│         │                                         │   stream=false,         │
+│         │                                         │   do_remote_decode=true │
+│         │                                         ▼                         │
+│         │                         [vLLM Prefill Pods] (same pool/namespace) │
+│         │                                         ▲                         │
+│         │ Port: e.g. 5557/TCP + RDMA/TCP          │                         │
+│         │ Protocol: NIXL / UCX (KV cache pull)    │                         │
+│         │ Encryption: not configured by sidecar   │                         │
+│         │ Auth: None                              │                         │
+│         └─────────────────────────────────────────┘                         │
+│                                                                             │
+│  [llm-d-routing-sidecar] (SSRF protection only)                             │
+│         │ Port: 6443/TCP (443 via kubernetes.default)                       │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS 1.2+ (client-go)                                  │
+│         │ Auth: ServiceAccount token (in-cluster) or kubeconfig             │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                   │
+│                                                                             │
+│  [kube-apiserver]                                                           │
+│  - LIST/WATCH inferencepools (inference.networking.x-k8s.io/v1alpha2,       │
+│    field selector metadata.name=<pool>) in pool namespace                   │
+│  - LIST/WATCH pods by pool spec.selector; 30s resync                        │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  REPO SCAFFOLD (deploy/) - NOT a working deployment                         │
+│                                                                             │
+│  [OpenShift Route ${PROJECT_NAME}-route] 443/TCP HTTPS, edge TLS            │
+│         │ plaintext to backend (conflicts with default secure-proxy=true)   │
+│         ▼                                                                   │
+│  [ClusterIP Service ${PROJECT_NAME}-service] 8080/TCP -> 8080               │
+│  - Selector app: ${PROJECT_NAME}-service does not match pod label           │
+│    ${PROJECT_NAME}-statefulset; binary listens on 8000, not 8080            │
+│         ▼                                                                   │
+│  [StatefulSet ${PROJECT_NAME}-0] SA operator-controller-manager, no args    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary (namespaced Roles only; no ClusterRoles):
+- Role: ${PROJECT_NAME}-exec-role
+  - API Groups: "" (core)
+  - Resources: pods/exec (resourceNames ${PROJECT_NAME}-0-0)
+  - Verbs: create
+  - Bound to: Group system:authenticated (every authenticated user)  [RISK]
+- Role: ssrf-allowlist-role (NOT in kustomization)
+  - API Groups: "" -> pods: get, watch, list
+  - API Groups: inference.networking.x-k8s.io -> inferencepools: get, watch, list
+  - Bound to: ServiceAccount "placeholder" with invalid apiGroup
+    rbac.authorization.k8s.io (API server rejects)
+
+Service Mesh / Gateway Configuration (platform-managed, from overlay 0011):
+- Istio DestinationRule for the workload originates TLS to 8000/TCP with
+  InsecureSkipVerify=true in P/D mode (sidecar loads certs once, no reload)
+- No NetworkPolicy, PeerAuthentication or AuthorizationPolicy in this repo
+
+Secrets:
+- (unnamed) mounted at -cert-path (kubernetes.io/tls: tls.crt, tls.key)
+  - Server cert for HTTPS listener; provisioned externally (KServe / service-ca)
+  - Auto-rotate: No (loaded once at startup)
+- (in-memory) self-signed cert - fallback when -cert-path empty
+  - Regenerated on every restart; 10-year validity; no SANs
+- ServiceAccount token (projected) - Kubernetes API auth for SSRF informer
+  - Auto-rotated by kubelet
+
+Crypto / FIPS:
+- Go crypto/tls; MinVersion TLS 1.2; TLS 1.3 negotiable
+- Cipher suites include ChaCha20-Poly1305 (not FIPS-approved)
+- Build: CGO_ENABLED=0 static, no strictfipsruntime -> fails check-payload
+  (RHOAI successor image llm-d-router/Dockerfile.konflux.sidecar is FIPS-capable)
+
+Security Risks Noted in Source:
+- SSRF protection off by default: anyone reaching :8000 can make the pod POST
+  to arbitrary host:port via x-prefiller-host-port
+- Allowlist is host-only (any port allowed); pod names also accepted
+- Unbounded io.ReadAll on request bodies; no server read/write timeouts
+- Full prompt bodies logged at -v >= 5
+- NewProxy error not returned in main.go -> nil-pointer panic on SSRF setup failure
+- Outbound TLS verification can be disabled per leg (-*-tls-insecure-skip-verify)

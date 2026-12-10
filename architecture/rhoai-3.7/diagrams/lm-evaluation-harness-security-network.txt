@@ -1,0 +1,147 @@
+lm-evaluation-harness (odh-ta-lmes-job-rhel9) - Security Network Diagram
+RHOAI 3.7 | branch rhoai-3.7 @ 94b1846 | lm_eval 0.4.8
+=========================================================================
+
+NOTE: This image is a run-to-completion batch Job runtime. It exposes NO
+network listeners, creates NO Services/Ingress, and ships NO Kubernetes
+manifests or RBAC. All traffic below is OUTBOUND (egress) from the Job pod.
+Pods are created by trustyai-service-operator (LMEvalJob) or eval-hub.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  TENANT NAMESPACE (Job pod)                                             │
+│  - NetworkPolicy: ingress-deny per job (eval-hub). Egress UNRESTRICTED. │
+│  - securityContext: UID 65532, restricted SCC                           │
+│  - Resources: from provider config (e.g. 100m/128Mi -> 500m/4Gi)        │
+│                                                                         │
+│  ── Flow 1: EvalHub Job pod ──────────────────────────────────────────  │
+│                                                                         │
+│  [eval-runtime-init] (init container)                                   │
+│         │ Port: 443/TCP  Protocol: HTTPS  Encryption: TLS               │
+│         │ Auth: repo creds / HF token / AWS creds                       │
+│         │ Purpose: stage tokenizer + datasets into /test_data           │
+│         ▼  (Git / Hugging Face / S3 - see EXTERNAL)                     │
+│                                                                         │
+│  [main.py adapter]  (no listener)                                       │
+│  - Reads /meta/job.json (ConfigMap mount; EVALHUB_JOB_SPEC_PATH         │
+│    confined under /meta)                                                │
+│  - Backend pinned to local-completions (tokenized_requests=False)       │
+│  - HF offline mode auto-enabled when /test_data bundle present          │
+│  - trust_remote_code allow list: ethics_cm only                         │
+│  - HF_ALLOW_CODE_EVAL allow list: humaneval, humaneval_instruct, mbpp   │
+│    (executes model-generated Python inside pod sandbox)                 │
+│  - Error text redacted (_sanitize_error_message) before callbacks       │
+│         │                                                               │
+│         │ Port: 8080/TCP (localhost)                                    │
+│         │ Protocol: HTTP   Encryption: None (loopback)                  │
+│         │ Auth: none from adapter; sidecar injects credentials          │
+│         ▼                                                               │
+│  [eval-runtime-sidecar]  (in-pod proxy)                                 │
+│         │ Port: 8443/TCP   Protocol: HTTPS                              │
+│         │ Encryption: TLS 1.2+ (OpenShift service-ca)                   │
+│         │ Auth: sidecar-injected ServiceAccount token                   │
+│         ▼  (to eval-hub API / MLflow - see PLATFORM)                    │
+│                                                                         │
+│  ── Flow 2: TrustyAI LMEvalJob pod ───────────────────────────────────  │
+│                                                                         │
+│  [lm_eval CLI] (lmes-pod-image + ta-lmes-driver)  (no listener)         │
+│  - Backend, trust_remote_code, allowCodeExecution, allowOnline          │
+│    governed by LMEvalJob CR fields                                      │
+│  [scripts/s3_downloader.py] (optional)  [scripts/oci.py] (optional)     │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  PLATFORM SERVICES (in-cluster)                                         │
+│                                                                         │
+│  [eval-hub API]  /api/v1/evaluations/jobs/{id}/events                   │
+│  - Port: 8443/TCP HTTPS, TLS 1.2+ (service-ca)                          │
+│  - Enforcement: kube-rbac-proxy; X-User / X-Tenant mapping              │
+│  - Receives: report_status, report_results (via sidecar)                │
+│                                                                         │
+│  [MLflow tracking server]                                               │
+│  - Port: per URI, HTTPS, TLS; Auth: injected token                      │
+│  - Receives: callbacks.mlflow.save (best effort, run ID returned)       │
+│                                                                         │
+│  [Model inference endpoint] (KServe / vLLM / llm-d)                     │
+│  - URL: job_spec.model.url + /v1/completions; port per URL              │
+│  - Protocol: HTTP or HTTPS; TLS when https                              │
+│    (default verify=True: certifi for requests, system store for aiohttp;│
+│     service-ca signed endpoints need trust bundle or sidecar proxy)     │
+│  - Auth: Bearer OPENAI_API_KEY (from model-auth Secret)                 │
+│                                                                         │
+│  [Kubernetes API]  6443/TCP HTTPS TLS                                   │
+│  - trustyai-service-operator creates Job pod (Operator SA token)        │
+│  - The image itself makes NO Kubernetes API calls                       │
+│                                                                         │
+├─────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                      │
+│                                                                         │
+│  [huggingface.co / Hub CDN]                                             │
+│  - 443/TCP HTTPS TLS; Auth: HF_TOKEN (gated resources)                  │
+│  - Datasets, tokenizers, metrics. Skipped in offline mode.              │
+│                                                                         │
+│  [OCI registry] (REGISTRY_URL, optional exports)                        │
+│  - 443/TCP HTTPS TLS (optional oci_insecure)                            │
+│  - Auth: REGISTRY_USERNAME/REGISTRY_PASSWORD or auth config             │
+│  - scripts/oci.py: --tls-verify=false whenever OCI_VERIFY_SSL is set    │
+│    to ANY value (incl. "true")  [RISK]                                  │
+│                                                                         │
+│  [S3-compatible storage] (AWS_S3_ENDPOINT)                              │
+│  - 443/TCP HTTPS; TLS with AWS_CA_BUNDLE, or disabled (S3_VERIFY_SSL)   │
+│  - Auth: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY                      │
+│  - Verification requires AWS_CA_BUNDLE (no system-store fallback)       │
+│                                                                         │
+│  [Third-party model APIs] OpenAI, Anthropic, watsonx.ai, TextSynth      │
+│  - 443/TCP HTTPS TLS; provider API key env vars                         │
+│  - Optional upstream backends (CLI / LMEvalJob path only)               │
+│                                                                         │
+│  [datasets-server.huggingface.co] 443/TCP HTTPS                         │
+│  - Dev-time config generator only (eus_exams/configs.py); not runtime   │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Inbound / Listeners:
+- None. No Services, Ingress, Routes, HTTP or gRPC endpoints.
+
+RBAC Summary:
+- None defined in this repository. No ClusterRoles, Roles or RoleBindings.
+- The Job pod ServiceAccount and its RBAC are owned by
+  trustyai-service-operator (LMEvalJob) or eval-hub (EvalHub jobs).
+- The image makes no Kubernetes API calls.
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy.
+- Network isolation: per-job ingress-deny NetworkPolicy (eval-hub).
+  Egress to arbitrary model URLs and the HF Hub is allowed unless the
+  platform restricts it.
+
+Secrets (consumed, not provisioned; none auto-rotate):
+- OPENAI_API_KEY (env, from SDK resolve_model_credentials()) - Bearer token
+  for OpenAI-compatible model endpoint; EvalHub model-auth Secret / user
+- HF_TOKEN (hf-token key in model-auth Secret, env/mounted) - gated HF
+  datasets/tokenizers; upstream CLI forwards it into EvaluationTracker
+  hf_hub_log_args
+- REGISTRY_USERNAME / REGISTRY_PASSWORD / OCI auth config - OCI results
+  export; EvalHub / user
+- OCI_USERNAME / OCI_PASSWORD / /tmp/.docker/config.json - scripts/oci.py
+  skopeo push; operator / user
+- AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY - scripts/s3_downloader.py;
+  user data connection Secret
+- ANTHROPIC_API_KEY, WATSONX_API_KEY, TEXTSYNTH_API_SECRET_KEY,
+  PERSPECTIVE_API_KEY - optional upstream backends; user
+- Note: secrets are exported to process env vars for the pod lifetime.
+
+Crypto / FIPS:
+- No server TLS. Client TLS: requests/aiohttp defaults, no min-version or
+  cipher overrides. Optional CA bundle via ssl.create_default_context
+  (symlinked / non-file bundles rejected).
+- CPython ssl/hashlib backed by RHEL 9.8 OpenSSL. No cryptography /
+  pyOpenSSL / pycryptodome in lock. uv removed (RHOAIENG-99284) to avoid
+  bundled Rust crypto failing check-payload.
+- SHA-256 used only for cache keys / doc IDs (non-security).
+
+Supply Chain:
+- Konflux hermetic build (Hermeto pip + rpm prefetch), hash-pinned
+  requirements/{cuda,cpu}/requirements.txt, rpms.lock.yaml (skopeo only).
+- Base: AIPCC cuda13.0-torch2.13-el9.8 (x86_64, aarch64),
+  cpu-torch2.13-el9.8 (ppc64le, s390x), digest pinned.
+- RISK: pip locks compiled against legacy rhoai/3.6 indexes vs channel
+  base images (possible torch 2.13 ABI mismatch);
+  include-system-site-packages = true.

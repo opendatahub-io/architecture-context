@@ -1,0 +1,169 @@
+WORKBENCHES (Kubeflow Notebooks v2 Workspaces controller) - RHOAI 3.7 - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/workbenches.md (commit ae146e5, branch rhoai-3.7)
+Deployment: overlays/gateway (USE_KUBE_GATEWAY=true), applied by workbenches-operator / rhods-operator
+
+=== FLOW A: Workspace IDE access (user traffic) ===
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                    │
+│                                                                          │
+│  [User Browser]                                                          │
+│         │                                                                │
+│         │ Port: 443/TCP                                                  │
+│         │ Protocol: HTTPS                                                │
+│         │ Encryption: TLS (gateway cert)                                 │
+│         │ Auth: Platform OAuth/OIDC (kube-auth-proxy at gateway,         │
+│         │       platform-managed, not configured by this component)      │
+│         │ Path: /workspace/connect/<ns>/<name>/<port-id>/                │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (openshift-ingress)                                             │
+│                                                                          │
+│  [data-science-gateway (Envoy, Gateway API)]                             │
+│  - Listener: 443/TCP, TLS edge termination                               │
+│  - HTTPRoute ws-<ns>-<name> (lives in CONTROLLER namespace, shared by    │
+│    all tenants), backendRef allowed by ReferenceGrant in user namespace  │
+│         │                                                                │
+│         │ Port: 8443/TCP                                                 │
+│         │ Protocol: HTTPS                                                │
+│         │ Encryption: TLS (service-CA cert <ws>-kube-rbac-proxy-tls);    │
+│         │   backend TLS depends on platform BackendTLS/DestinationRule   │
+│         │ Auth: Bearer token forwarded                                   │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACE (tenant project)                                         │
+│                                                                          │
+│  [Service <workspace>-kube-rbac-proxy] ClusterIP 8443/TCP                │
+│         │                                                                │
+│         ▼                                                                │
+│  [Workspace Pod (StatefulSet)]                                           │
+│  - ServiceAccount: per-workspace SA                                      │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │ kube-rbac-proxy sidecar (odh-kube-rbac-proxy, PullAlways,          │  │
+│  │ hardened securityContext)                                          │  │
+│  │ - 8443/TCP HTTPS (health 8444/TCP HTTPS)                           │  │
+│  │ - TLS: cluster tlsSecurityProfile under strict adherence, else     │  │
+│  │   Intermediate (TLS 1.2+); FIPS mode -> ECDHE AES-GCM + FIPS curves│  │
+│  │ - AuthN: TokenReview   AuthZ: SAR get kubeflow.org/workspaces/     │  │
+│  │   <name> in <ns>                                                   │  │
+│  │        │                    │                                      │  │
+│  │        │                    │ Port: 6443/TCP HTTPS, TLS 1.2+       │  │
+│  │        │                    │ Auth: workspace SA                   │  │
+│  │        │                    │       (system:auth-delegator CRB)    │  │
+│  │        │                    └────────────► [kube-apiserver]        │  │
+│  │        │ Port: 127.0.0.1:<port> (e.g. 8888/TCP)                    │  │
+│  │        │ Protocol: HTTP   Encryption: None (loopback)              │  │
+│  │        │ Auth: X-Auth-Request-User / X-Auth-Request-Groups headers │  │
+│  │        ▼                                                           │  │
+│  │ IDE container (JupyterLab / code-server / RStudio)                 │  │
+│  └────────────────────────────────────────────────────────────────────┘  │
+│                                                                          │
+│  [Service <workspace>] ClusterIP, image ports (e.g. 8888/TCP), HTTP,     │
+│   no TLS, no auth (target of controller activity probe)                  │
+└──────────────────────────────────────────────────────────────────────────┘
+
+=== FLOW B: Control plane (controller, admission, monitoring) ===
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  KUBERNETES CONTROL PLANE                                                │
+│                                                                          │
+│  [kube-apiserver] 6443/TCP HTTPS TLS 1.2+                                │
+│         │                                     ▲                          │
+│         │ Admission review                    │ CRUD/watch, pods/exec    │
+│         │ Port: 443/TCP -> 9443/TCP           │ (SPDY/WebSocket),        │
+│         │ Protocol: HTTPS                     │ TokenReview/SAR,         │
+│         │ Encryption: TLS (service-CA cert,   │ read apiservers TLS      │
+│         │   cluster TLS profile)              │ profile                  │
+│         │ Auth: API server admission, CA      │ Port: 6443/TCP HTTPS     │
+│         │   bundle injected on VWC            │ Auth: controller SA token│
+│         ▼                                     │                          │
+├──────────────────────────────────────────────────────────────────────────┤
+│  CONTROLLER NAMESPACE (APPLICATIONS_NAMESPACE, e.g.                      │
+│  redhat-ods-applications / opendatahub)                                  │
+│                                                                          │
+│  [workspaces-controller Deployment] 1 replica, leader election           │
+│  - ServiceAccount: workspaces-controller                                 │
+│  - Image: quay.io/rhoai/odh-workbenches-controller-rhel10 (UID 65532)    │
+│  - 9443/TCP HTTPS  validating webhooks (failurePolicy=Fail)              │
+│  - 8081/TCP HTTP   /healthz, /readyz (unauthenticated)                   │
+│  - 8443/TCP HTTPS  /metrics (Bearer -> TokenReview + SAR)                │
+│  - TLS: OpenShift APIServer tlsSecurityProfile, Intermediate fallback,   │
+│    HTTP/2 disabled; manager restarts on profile change                   │
+│         │                                     ▲                          │
+│         │ Activity probe                      │ Port: 8443/TCP HTTPS     │
+│         │ Port: workspace port (e.g. 8888)    │ TLS: service-CA,         │
+│         │ Protocol: HTTP                      │   serverName set         │
+│         │ Encryption: NONE (plaintext)        │ Auth: Bearer SA token -> │
+│         │ Auth: NONE                          │   TokenReview/SAR        │
+│         ▼                                     │                          │
+│  -> [Workspace Service] in every user ns  [Prometheus]                   │
+│     GET /.../api/status (10s ctx timeout)  (openshift-monitoring,        │
+│                                             openshift-user-workload-     │
+│                                             monitoring, redhat-ods-      │
+│                                             monitoring, opendatahub-     │
+│                                             monitoring)                  │
+└──────────────────────────────────────────────────────────────────────────┘
+
+Services:
+- workspaces-webhook-service             ClusterIP 443/TCP -> 9443  HTTPS  service-CA TLS   admission
+- workspaces-controller-metrics-service  ClusterIP 8443/TCP -> 8443 HTTPS  service-CA TLS   Bearer + TokenReview/SAR
+- <workspace>-kube-rbac-proxy (dynamic)  ClusterIP 8443/TCP -> 8443 HTTPS  service-CA TLS   Bearer + SAR
+- <workspace> (dynamic)                  ClusterIP image ports      HTTP   none             none
+
+NetworkPolicies:
+- workspaces-controller-allow-ports: ingress 9443/TCP and 8081/TCP from ANY peer; egress ALL (egress: [{}])
+- metrics NetworkPolicy: ingress 8443/TCP only from openshift-monitoring, openshift-user-workload-monitoring,
+  redhat-ods-monitoring, opendatahub-monitoring
+- default-deny-ingress (base/namespace) is only in the istio overlay, NOT in gateway/openshift overlays
+- Controller creates NO per-workspace NetworkPolicies; tenant isolation depends on project-level policies
+
+RBAC Summary:
+- ClusterRole: workspaces-manager-role (bound to SA workspaces-controller via workspaces-manager-rolebinding)
+  - kubeflow.org: workspaces, workspacekinds                -> create, delete, get, list, patch, update, watch
+  - kubeflow.org: */status                                  -> get, patch, update;  */finalizers -> update
+  - core: configmaps, events, namespaces, pods              -> get, list, watch
+  - core: pods/exec                                         -> create   (cluster-wide, activity probes)
+  - core: serviceaccounts, services                         -> create, delete, get, list, patch, update, watch
+  - apps: statefulsets                                      -> create, delete, get, list, patch, update, watch
+  - authentication.k8s.io tokenreviews; authorization.k8s.io subjectaccessreviews -> create
+  - rbac.authorization.k8s.io: rolebindings                 -> create, delete, get, list, patch, update, watch
+  - rbac.authorization.k8s.io: clusterroles                 -> bind (ALL ClusterRoles)
+  - networking.istio.io: virtualservices                    -> CRUD (Istio mode only)
+  - gateway patch: httproutes, referencegrants, configmaps, clusterrolebindings -> CRUD;
+                   bind on clusterroles/system:auth-delegator
+- ClusterRole: workspaces-controller-tls-profile-role -> config.openshift.io apiservers: get, list, watch
+- Role: workspaces-leader-election-role (controller ns) -> configmaps, leases, events
+- Dynamic: ClusterRoleBinding ws-<name>-rbac-<ns>-auth-delegator -> system:auth-delegator for workspace SA
+- Dynamic: RoleBindings in user ns -> ClusterRoles from WorkspaceKind.spec.podTemplate.serviceAccount.clusterRoles
+- User access: workspaces-admin/-edit/-view aggregated into OpenShift admin/edit/view
+
+Admission Webhooks (ValidatingWebhookConfiguration, CA bundle injected by service-ca):
+- vworkspace.kb.io     /validate-kubeflow-org-v1beta1-workspace      Workspace CREATE, UPDATE       failurePolicy=Fail
+- vworkspacekind.kb.io /validate-kubeflow-org-v1beta1-workspacekind  WorkspaceKind CREATE, UPDATE, DELETE  failurePolicy=Fail
+- /convert conversion webhook: scaffolded but DISABLED
+
+Secrets:
+- workspaces-controller-webhook-cert (kubernetes.io/tls) - webhook serving cert, OpenShift service-ca, auto-rotated
+- workspaces-controller-metrics-tls  (kubernetes.io/tls) - metrics serving cert, OpenShift service-ca, auto-rotated
+- <workspace>-kube-rbac-proxy-tls    (kubernetes.io/tls) - per-workspace proxy cert, service-ca via controller-set
+                                                           Service annotation, auto-rotated
+- webhook-server-cert                (kubernetes.io/tls) - istio overlay only, cert-manager self-signed
+- Controller does not cache Secrets (cache disabled globally)
+
+FIPS / Crypto:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime -tags strictfipsruntime, dynamic linking,
+  UBI 10 (ubi10/ubi-minimal:10.2, digest-pinned), hermetic gomod prefetch (Hermeto)
+- Runtime: FIPS detection via fips140.Enabled() or /proc/sys/crypto/fips_enabled; proxy ciphers filtered to AES-GCM
+- No MD5/SHA1/RC4 or InsecureSkipVerify in non-test controller code
+
+Security Observations / Risks:
+1. Privilege: bind on ALL ClusterRoles -> whoever authors a WorkspaceKind (cluster-scoped, admin-only) can grant
+   any ClusterRole to workspace SAs in any namespace. WorkspaceKind authorship = cluster-admin-equivalent boundary.
+2. pods/exec create is cluster-wide.
+3. Activity probe is plaintext HTTP with no auth to workspace Services in all user namespaces.
+4. Controller NetworkPolicy: allow-all egress; 9443/8081 ingress open to any peer.
+5. IDE access requires only `get` on the Workspace, so project `view` users get interactive IDE access.
+6. HTTPRoutes for all tenants share the controller namespace; names ws-<ns>-<name> may collide across hyphenated
+   namespace/name pairs.
+7. Per-workspace system:auth-delegator ClusterRoleBindings are cluster-scoped and rely on finalizer cleanup.
+8. Image metadata mismatch: Dockerfile LABEL name says -rhel9; output image is -rhel10.

@@ -1,0 +1,141 @@
+llm-d-batch-gateway-operator — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-batch-gateway-operator.md
+Commit: a78d4d03a53282eb4d4a303e965954bb3059e147 (rhoai-3.7)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Batch API Client]                                                          │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (terminated at the parent Gateway listener)        │
+│         │ Auth: Gateway / auth proxy (e.g. MaaS)                             │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform Gateway — NOT deployed by this operator)                  │
+│                                                                              │
+│  [Platform Gateway / auth proxy] (spec.httpRoute.parentRefs)                 │
+│  - HTTPRoute <lbg>-apiserver (optional): PathPrefix /v1/batches, /v1/files   │
+│  - Injects X-MaaS-Username (tenant) + X-Gateway-Token (shared proxy token)   │
+│         │                                                                    │
+│         │ Port: 8000/TCP                                                     │
+│         │ Protocol: HTTP, or HTTPS when spec.tls.enabled                     │
+│         │ Encryption: Optional TLS (cluster TLS profile min version/ciphers) │
+│         │ Auth: X-Gateway-Token + X-MaaS-Username                            │
+│         │       (401 if missing unless allowAnonymousTenant: true)           │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL — Namespace: <CR namespace> (operands, owned by the CR)    │
+│                                                                              │
+│  [<lbg>-apiserver]  Deployment                                               │
+│  - Ports: 8000/TCP (API), 8081/TCP (/metrics, /health, /ready)               │
+│  - Service: ClusterIP <lbg>-apiserver                                        │
+│  - NetworkPolicy: OPTIONAL, default OFF (spec.apiServer.networkPolicy)       │
+│    !! With it off, any in-cluster pod that knows the proxy token can reach   │
+│       8000/TCP directly and assert any tenant.                               │
+│                                                                              │
+│  [<lbg>-processor]  StatefulSet, headless Service, 9090/TCP metrics/health   │
+│  [<lbg>-gc]         Deployment, 9091/TCP metrics, SA <lbg>-gc                │
+│  [async-processor]  Deployment, 8081/TCP health, 9090/TCP metrics            │
+│                                                                              │
+│  Credentials: Secret spec.secretRef (or copied <lbg>-credentials),           │
+│               mounted at /etc/.secrets/                                      │
+│         │                                                                    │
+│         ├─► PostgreSQL       5432/TCP (typical)  PostgreSQL  per URL TLS     │
+│         │                    Auth: postgresql-url (Secret)                   │
+│         ├─► Redis/Valkey     6379/TCP (typical)  RESP  optional TLS          │
+│         │                    Auth: redis-url (Secret)                        │
+│         │                    (asyncConfig.tls.insecureSkipVerify passthrough)│
+│         ├─► S3 / GCS         443/TCP  HTTPS  TLS                             │
+│         │                    Auth: S3 keys (Secret) / GCP Workload Identity  │
+│         ├─► Inference GW /   user-configured  HTTP(S)  per URL               │
+│         │   InferencePool    Auth: inference-api-key (optional)              │
+│         ├─► Thanos Querier   9091/TCP  HTTPS (enforced if prometheusAuth)    │
+│         │   (async gating)   TLS service-ca CA; SA bearer token              │
+│         │                    (needs manually granted cluster-monitoring-view)│
+│         └─► OTLP collector   user-configured  OTLP  optional TLS             │
+│                              (spec.otel.insecure passthrough)                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL — Namespace: redhat-ods-applications (ODH: opendatahub)    │
+│                                                                              │
+│  [Prometheus] (openshift-monitoring / redhat-ods-monitoring)                 │
+│         │                                                                    │
+│         │ Port: 8443/TCP                                                     │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (service-ca cert, cluster TLS profile)             │
+│         │ Auth: Bearer token → TokenReview + SubjectAccessReview             │
+│         ▼                                                                    │
+│  [llm-d-batch-gateway-operator]  Deployment, 1 replica, leader election      │
+│  - ServiceAccount: llm-d-batch-gateway-operator                              │
+│  - Image: quay.io/rhoai/odh-llm-d-batch-gateway-operator-rhel10:rhoai-3.7    │
+│  - 8443/TCP /metrics  HTTPS, authn/authz (--metrics-secure=true)             │
+│  - 8081/TCP /healthz, /readyz  HTTP, no auth (kubelet probes)                │
+│  - NetworkPolicy allow-metrics-traffic: 8443 only from monitoring namespaces │
+│         │                                                                    │
+│         │ Port: 6443/TCP                                                     │
+│         │ Protocol: HTTPS / WSS (watch)                                      │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: ServiceAccount token                                         │
+│         ▼                                                                    │
+│  [Kubernetes API server]                                                     │
+│  - SSA of all operand objects into the CR namespace (owner references)       │
+│  - Orphan sweep across 13 managedGVKs                                        │
+│  - Reads config.openshift.io APIServer TLS profile (restart on change)       │
+│  - ReferenceGrant check + cross-namespace Secret copy                        │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: llm-d-batch-gateway-operator  (ClusterRoleBinding → SA llm-d-batch-gateway-operator)
+  - "": configmaps, serviceaccounts, services            create,delete,get,list,patch,update,watch
+  - "": secrets  (CLUSTER-WIDE)                           create,get,list,patch,watch
+  - "": pods                                              get,list,watch
+  - "": events                                            create,patch
+  - apps: deployments, statefulsets                       create,delete,get,list,patch,update,watch
+  - rbac.authorization.k8s.io: roles, rolebindings        create,delete,get,list,patch,update,watch
+  - networking.k8s.io: networkpolicies                    create,delete,get,list,patch,update,watch
+  - gateway.networking.k8s.io: httproutes                 create,delete,get,list,patch,update,watch
+  - gateway.networking.k8s.io: referencegrants            get,list,watch
+  - cert-manager.io: certificates                         create,delete,get,list,patch,update,watch
+  - monitoring.coreos.com: podmonitors, prometheusrules, servicemonitors
+                                                          create,delete,get,list,patch,update,watch
+  - batch.llm-d.ai: llmbatchgateways                      get,list,patch,update,watch
+  - batch.llm-d.ai: llmbatchgateways/status               get,patch,update
+  - batch.llm-d.ai: llmbatchgateways/finalizers           update
+  - config.openshift.io: apiservers                       get,list,watch
+  - authentication.k8s.io: tokenreviews                   create
+  - authorization.k8s.io: subjectaccessreviews            create
+- Role: llm-d-batch-gateway-leader-election-role (redhat-ods-applications)
+  - coordination.k8s.io: leases                           create,delete,get,list,patch,update,watch
+  - "": events                                            create,patch
+- Aggregated user roles:
+  - llm-d-batch-gateway-admin (aggregate-to-admin, aggregate-to-edit): llmbatchgateways full CRUD; status get
+  - llm-d-batch-gateway-view  (aggregate-to-view): llmbatchgateways get,list,watch; status get
+- Operand (conditional): Role <lbg>-gc-pod-watcher (pods, statefulsets: get,list,watch) → SA <lbg>-gc
+
+Network Policies:
+- allow-metrics-traffic (operator pods): ingress 8443/TCP from redhat-ods-monitoring, openshift-monitoring; probe port open
+- <lbg>-apiserver NetworkPolicy (operand): opt-in, default OFF
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy is created by this operator.
+
+Secrets:
+- llm-d-batch-gateway-operator-metrics-tls (kubernetes.io/tls) - operator metrics cert, OpenShift service-ca, auto-rotated (reloaded per handshake)
+- spec.secretRef e.g. batch-gateway-secrets (Opaque) - postgresql-url, redis-url, inference-api-key, s3-secret-access-key, apiserver-proxy-token; user-provisioned, no rotation
+- <lbg>-credentials - cross-namespace copy of secretRef (ReferenceGrant-gated, owner-referenced, annotated batch.llm-d.ai/copied-from), re-synced on source change
+- <lbg>-apiserver-tls (kubernetes.io/tls, optional) - API server cert from cert-manager Certificate or user Secret (spec.tls.secretName)
+- spec.processor.asyncConfig.tls.secretName (optional) - CA/client cert for async transport, user-provisioned
+
+TLS / Crypto:
+- Min TLS and ciphers from the OpenShift APIServer TLS profile (Intermediate fallback, TLS 1.2); TLS 1.0/1.1 minimums rejected
+- The same profile is projected into the operand API server Helm values; a profile change restarts the operator
+- Konflux build: CGO_ENABLED=1, GOEXPERIMENT=strictfipsruntime, UBI 10 ubi-minimal (OpenSSL)
+
+Security Risks / Notes:
+- Operator SA can read all Secrets cluster-wide; the cluster-wide Secret informer caches every Secret
+- The secretWatchFilter is never pruned
+- Tenant identity rests on the proxy-injected header + shared apiserver-proxy-token; a leaked token allows tenant impersonation within an instance
+- API server NetworkPolicy is off by default
+- insecureSkipVerify (asyncConfig.tls) and otel.insecure are passed through to operands unchanged
+- managedGVKs orphan list is not enforced to cover all chart kinds

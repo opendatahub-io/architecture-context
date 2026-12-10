@@ -1,0 +1,145 @@
+MLflow (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/mlflow.md (commit 5060f44, mlflow 3.17.0)
+Image:  quay.io/rhoai/odh-mlflow-rhel10 (deployed by the MLflow Operator)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Browser / MLflow SDK (mlflow-skinny) / mlflow-tracing OTLP exporter]       │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS (REST, GraphQL, OTLP/HTTP protobuf, artifacts)     │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: Kubernetes bearer token (MLFLOW_TRACKING_TOKEN / cookie)     │
+│         │ Tenant: X-MLFLOW-WORKSPACE header (= namespace name)               │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform edge)                                                     │
+│                                                                              │
+│  [Data Science Gateway (Gateway API)]                                        │
+│  - Route: operator-managed HTTPRoute, path /mlflow                           │
+│  - Port: 443/TCP external                                                    │
+│  - TLS Mode: SIMPLE (edge termination at Gateway), TLS 1.2+                  │
+│  - AuthN: platform ingress policy (bearer / cookie)                          │
+│         │                                                                    │
+│         │ Port: 5000/TCP                                                     │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: none in container; Gateway-to-backend TLS is           │
+│         │             operator-dependent                                     │
+│         │ Auth: forwarded caller bearer token                                │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL (operator-managed namespace)                               │
+│                                                                              │
+│  [Service: mlflow] ClusterIP 5000/TCP → targetPort 5000                      │
+│  - No per-tenant NetworkPolicy defined by this repo                          │
+│         │                                                                    │
+│         ▼                                                                    │
+│  [MLflow server pod]                                                         │
+│  - CMD: mlflow server --app-name kubernetes-auth --enable-workspaces         │
+│         --workspace-store-uri kubernetes:// --serve-artifacts (port 5000)    │
+│  - uvicorn, 4 workers; FastAPI routers + Flask app mounted at /              │
+│  - Request pipeline:                                                         │
+│      1. HostValidationMiddleware (allow-list, default localhost +            │
+│         private IPs; set MLFLOW_SERVER_ALLOWED_HOSTS behind Gateway)         │
+│      2. CORS origin check, cross-origin state-change block,                  │
+│         X-Content-Type-Options / X-Frame-Options headers                     │
+│      3. kubernetes-auth plugin (mlflow-kubernetes-plugins==2.1.1):           │
+│         SelfSubjectAccessReview on mlflow.kubeflow.org pseudo-resources      │
+│         in the workspace namespace, using the caller's token                 │
+│      4. Workspace resolution via kubernetes:// provider                      │
+│      5. Workspace-filtered store queries / artifact path rewrite             │
+│  - /health: unauthenticated, exempt from Host validation                     │
+│  - /metrics: optional (--expose-prometheus), HTTP 5000/TCP                   │
+│  - Disabled by env: AI Gateway, Assistant, job execution, telemetry,         │
+│    model catalog                                                             │
+│         │                     │                     │                        │
+│         │ (a)                 │ (b)                 │ (c)                    │
+│         ▼                     ▼                     ▼                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [Kubernetes API server]                                                     │
+│  (a) SelfSubjectAccessReview                                                 │
+│      - Port: 443/TCP (6443 on OpenShift)  Protocol: HTTPS  TLS 1.2+          │
+│      - Auth: caller's bearer token (per request)                             │
+│  (a') Namespace list/watch (workspace discovery)                             │
+│      - Port: 443/TCP  Protocol: HTTPS  TLS 1.2+                              │
+│      - Auth: pod ServiceAccount token                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  DATA STORES (shared by all tenants)                                         │
+│                                                                              │
+│  (b) [Backend store DB: PostgreSQL / MySQL / MSSQL / SQLite]                 │
+│      - Port: 5432/TCP (PostgreSQL), 3306/TCP (MySQL), 1433/TCP (MSSQL)       │
+│      - Protocol: SQL (SQLAlchemy)                                            │
+│      - Encryption: configurable via driver / backend URI                     │
+│      - Auth: credentials embedded in backend store URI                       │
+│      - Isolation: workspace column, application-level query filter           │
+│                                                                              │
+│  (c) [Artifact store: S3 / S3-compatible (GCS, Azure Blob optional)]         │
+│      - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+                  │
+│      - Auth: AWS access keys / IAM (cloud credentials for GCS/Azure)         │
+│      - Isolation: path prefix workspaces/{ws}/ or per-namespace              │
+│        MLflowConfig artifact root                                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (inactive by default)                                     │
+│                                                                              │
+│  [LLM providers: api.openai.com, Anthropic, Bedrock, Cohere, Mistral, ...]   │
+│      - Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+                  │
+│      - Auth: provider API keys from env                                      │
+│      - Only reachable if MLFLOW_ENABLE_AI_GATEWAY / ASSISTANT / judges       │
+│        are turned on by the operator                                         │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Optional internal flow:
+  [Prometheus] ──HTTP 5000/TCP, plaintext──▶ [MLflow /metrics] (only with --expose-prometheus)
+
+RBAC Summary:
+- This repository defines no ClusterRoles, Roles or bindings.
+- Server ServiceAccount (granted by MLflow Operator):
+  - core: namespaces - list, watch            (workspace discovery)
+  - authorization.k8s.io: selfsubjectaccessreviews - create  (per-request authZ)
+- End users: roles on mlflow.kubeflow.org pseudo-resources (non-persisted),
+  defined outside this repo; checked via SSAR in the workspace namespace.
+
+Authentication & Authorization:
+- All REST / GraphQL / OTLP / artifact / registry APIs on 5000/TCP:
+  Bearer token + X-MLFLOW-WORKSPACE → kubernetes-auth plugin (SSAR).
+  Workspace list filtered to namespaces the caller can access.
+- External /mlflow: TLS + bearer/cookie at Data Science Gateway.
+- Host allow-list / CORS / cross-origin block on all non-health endpoints
+  (configurable: MLFLOW_SERVER_ALLOWED_HOSTS, MLFLOW_SERVER_CORS_ALLOWED_ORIGINS;
+  can be disabled with MLFLOW_SERVER_DISABLE_SECURITY_MIDDLEWARE).
+- /health: no auth.
+
+Service Mesh Configuration:
+- None defined in this repo. No PeerAuthentication / AuthorizationPolicy.
+- In-pod listener is plaintext HTTP; TLS is terminated at the Gateway.
+
+Secrets:
+- Backend store URI (MLFLOW_BACKEND_STORE_URI / --backend-store-uri) - DB connection
+  string with credentials; MLflow Operator from Secret; no auto-rotate
+- AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN - S3 artifact access;
+  operator / user Secret; no auto-rotate
+- MLFLOW_CRYPTO_KEK_PASSPHRASE - KEK for AES-GCM envelope encryption of gateway secrets;
+  falls back to a shared built-in default passphrase when unset (RISK)
+- MLFLOW_WEBHOOK_SECRET_ENCRYPTION_KEY - Fernet key for webhook secrets; random per
+  process when unset (secrets unreadable across restarts/workers)
+- MLFLOW_TRACKING_TOKEN / Authorization header - client Kubernetes token; per token lifetime
+- LLM provider keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, AWS_BEARER_TOKEN_BEDROCK, ...) -
+  inactive by default
+- DATABRICKS_*, AZURE_STORAGE_SAS_TOKEN, JUPYTERHUB_API_TOKEN, TYPESAFE_API_KEY - optional
+
+Multi-Tenancy Risks:
+- One shared server, DB and default artifact root for all namespaces; isolation of data
+  at rest is enforced by application code, not Kubernetes.
+- Authorization code lives in mlflow-kubernetes-plugins (outside this repo); new upstream
+  FastAPI routers must be covered on each rebase (Skills Registry needed plugin 2.1.0+).
+- No per-tenant rate limiting or quotas (shared uvicorn workers).
+- Missing X-MLFLOW-WORKSPACE header falls back to the default workspace when configured.
+
+FIPS / Crypto:
+- No server TLS (plain HTTP in pod); OpenSSL from UBI10 base used by Python ssl and
+  cryptography (AES-GCM, PBKDF2-HMAC, Fernet).
+- MD5/SHA1 only with usedforsecurity=False.
+- MLFLOW_TRACKING_INSECURE_TLS can disable client certificate verification.

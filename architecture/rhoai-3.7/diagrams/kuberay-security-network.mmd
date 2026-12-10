@@ -1,0 +1,83 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Browser["Browser / User"]
+        Client["User / CodeFlare SDK<br/>kubectl / oc"]
+    end
+
+    subgraph Ingress["INGRESS - openshift-ingress"]
+        Gateway["data-science-gateway<br/>443/TCP HTTPS<br/>TLS terminated at Gateway<br/>Platform OAuth/OIDC"]
+    end
+
+    subgraph ControlPlane["CLUSTER CONTROL PLANE"]
+        K8sAPI["Kubernetes API server<br/>6443/TCP HTTPS TLS 1.2+"]
+        CertMgr["cert-manager"]
+        SvcCA["OpenShift service-CA"]
+    end
+
+    subgraph NS_Platform["Namespace: redhat-ods-applications (opendatahub in ODH)"]
+        Operator["kuberay-operator Pod<br/>SA: kuberay-operator<br/>SCC: run-as-ray-user<br/>UID 1000, drop ALL"]
+        MetricsSvc["Service kuberay-operator<br/>8443/TCP HTTPS<br/>service-CA cert<br/>Bearer → TokenReview/SAR<br/>(binary default bind :8080)"]
+        WebhookSvc["Service kuberay-webhook-service<br/>443 → 9443/TCP HTTPS<br/>cert-manager self-signed"]
+        HealthPort["Health :8082 HTTP<br/>no auth"]
+        HTTPRoute["HTTPRoute ns-cluster<br/>/ray/ns/cluster"]
+    end
+
+    subgraph NS_Monitoring["Namespaces: openshift-monitoring / user-workload / redhat-ods-monitoring"]
+        Prom["Prometheus"]
+    end
+
+    subgraph NS_User["Namespace: user data science project (tenant)"]
+        NP["NetworkPolicy: deny-all ingress<br/>+ platform allowlist"]
+        HeadSvc["head-svc<br/>8265 dashboard HTTP<br/>10001 client / 6379 GCS gRPC<br/>8080 metrics / 8000 serve"]
+        Head["Ray head Pod<br/>kube-rbac-proxy :8443 HTTPS<br/>SAR get services/cluster-head-svc"]
+        Workers["Ray worker Pods"]
+        Submitter["RayJob submitter Pod<br/>label ray.io/originated-from-crd=RayJob"]
+        SameNS["Other same-namespace pods<br/>e.g. workbenches"]
+        Secrets["Per-cluster CA + leaf TLS secrets<br/>RSA 4096 CA 10y, leaf 90d"]
+    end
+
+    %% Ingress flows
+    Browser -->|"HTTPS/443<br/>TLS<br/>Platform OAuth/OIDC"| Gateway
+    Gateway -->|"HTTP/8265<br/>plaintext<br/>NetworkPolicy: Gateway pods only"| HeadSvc
+    HTTPRoute -.->|"parentRef"| Gateway
+    HTTPRoute -.->|"cross-ns backend via ReferenceGrant"| HeadSvc
+    Client -->|"HTTPS/6443<br/>TLS 1.2+<br/>User bearer / OAuth"| K8sAPI
+
+    %% Control plane flows
+    K8sAPI -->|"HTTPS/443→9443<br/>TLS cluster profile<br/>CA bundle injected"| WebhookSvc
+    WebhookSvc --> Operator
+    Operator -->|"HTTPS/6443<br/>TLS 1.2+<br/>SA token"| K8sAPI
+    CertMgr -.->|"issues"| Secrets
+    CertMgr -.->|"webhook cert"| WebhookSvc
+    SvcCA -.->|"metrics cert"| MetricsSvc
+
+    %% Operator to Ray (plaintext)
+    Operator -->|"HTTP/8265<br/>plaintext, no auth<br/>NP operator peer rule"| HeadSvc
+    Operator -->|"HTTP/8000<br/>plaintext, no auth"| Head
+
+    %% In-namespace
+    Submitter -->|"HTTP/8265<br/>no auth<br/>NP RayJob rule"| HeadSvc
+    SameNS -->|"HTTP/8265, gRPC/10001<br/>no auth<br/>broad same-ns rule"| HeadSvc
+    Workers -->|"gRPC/6379<br/>mTLS leaf certs"| Head
+    HeadSvc --> Head
+
+    %% Monitoring
+    Prom -->|"HTTPS/8443<br/>TLS service-CA<br/>Bearer → TokenReview/SAR"| MetricsSvc
+    MetricsSvc --> Operator
+    Prom -->|"HTTP/8080<br/>no auth<br/>PodMonitor"| Head
+    Prom -->|"HTTP/8080<br/>no auth"| Workers
+
+    %% Styling
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef control fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef platform fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef tenant fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+
+    class Browser,Client external
+    class Gateway ingress
+    class K8sAPI,CertMgr,SvcCA control
+    class Operator,MetricsSvc,WebhookSvc,HealthPort,HTTPRoute,Prom platform
+    class NP,HeadSvc,Head,Workers,Submitter,Secrets tenant
+    class SameNS risk

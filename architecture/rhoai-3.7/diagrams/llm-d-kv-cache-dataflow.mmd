@@ -1,0 +1,38 @@
+sequenceDiagram
+    participant VLLM as vLLM pod<br/>ZMQ PUB
+    participant Sub as kv-cache-manager<br/>ZMQ SUB 5557/TCP
+    participant Pool as kvevents.Pool<br/>sharded workers
+    participant Index as kvblock.Index<br/>in-memory
+    participant Redis as Redis/Valkey<br/>optional
+    participant Sched as Scheduler / router
+    participant API as kv-cache-manager<br/>HTTP 8080/TCP
+    participant Tok as UDS tokenizer<br/>gRPC over Unix socket
+    participant PVCE as PVC evictor
+    participant PVC as KV-cache PVC
+
+    Note over VLLM,Redis: Flow 1 - KV event ingestion (write path)
+    VLLM->>Sub: BlockStored / BlockRemoved (msgpack)<br/>topic kv@podIP@model<br/>ZMQ, no encryption, no auth
+    Sub->>Pool: Enqueue, shard by FNV-32a(pod)
+    Pool->>Index: Add / evict block keys per pod and tier
+    opt Redis backend configured
+        Index->>Redis: RESP/TCP<br/>TLS only with rediss:// or valkeys://<br/>URL credentials
+    end
+
+    Note over Sched,Index: Flow 2 - Pod scoring (read path)
+    Sched->>API: POST /score_completions or /score_chat_completions<br/>HTTP, no TLS, no auth
+    API->>Tok: Tokenize / RenderChatTemplate<br/>gRPC insecure creds over UDS
+    Tok-->>API: Token IDs
+    API->>API: FNV-64a chained block hashing<br/>(PYTHONHASHSEED, BLOCK_SIZE must match vLLM)
+    API->>Index: Lookup block keys for candidate pods
+    opt Redis backend configured
+        Index->>Redis: Lookup (RESP/TCP)
+        Redis-->>Index: Pod/tier entries
+    end
+    Index-->>API: Block hits per pod
+    API-->>Sched: JSON pod to score map<br/>(GPU weight 1.0, CPU 0.8)
+
+    Note over PVCE,Sub: Flow 3 - PVC eviction (offload storage)
+    PVCE->>PVC: Crawl and delete cold files by access time<br/>POSIX FS via volume mount
+    opt STORAGE_EVENTS_ENDPOINT set
+        PVCE->>Sub: BlockRemoved (ZMQ PUB bind, e.g. 5559/TCP)<br/>no encryption, no auth
+    end

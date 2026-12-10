@@ -1,0 +1,59 @@
+sequenceDiagram
+    participant RHOAI as RHOAI Operator
+    participant Mod as ogx-module<br/>SA operator
+    participant User as User / GitOps
+    participant API as kube-apiserver<br/>6443/TCP HTTPS
+    participant WH as Webhook Service<br/>443→9443/TCP HTTPS
+    participant Op as ogx-k8s-operator<br/>SA controller-manager
+    participant Reg as OCI Registry<br/>443/TCP (80 fallback)
+    participant OGX as OGX Server Service<br/>8321/TCP HTTP
+    participant Praxis as Praxis Gateway<br/>praxis-standalone
+    participant Ing as Ingress Controller<br/>443/TCP HTTPS
+    participant Prov as Model Provider<br/>(e.g. vLLM)
+    participant Job as Praxis Migration Job<br/>distribution image
+    participant DB as Praxis Target DB<br/>PostgreSQL
+    participant Prom as Prometheus
+
+    Note over RHOAI,API: Flow 7 - Platform install (RHOAI)
+    RHOAI->>API: Deploy ogx-module, create OGX CR<br/>HTTPS TLS, platform SA
+    API-->>Mod: Watch OGX CR
+    Mod->>API: Apply rhoai overlay: CRD, RBAC,<br/>Deployment, ValidatingWebhookConfiguration<br/>HTTPS TLS, SA operator
+    Mod->>API: Update OGX CR status (deployment + webhook ready)
+
+    Note over User,Op: Flow 1 - OGXServer create/update and reconcile
+    User->>API: Create/Update OGXServer<br/>HTTPS TLS, user token (RBAC)
+    API->>WH: AdmissionReview POST /validate-ogx-io-v1beta1-ogxserver<br/>TLS (APIServer profile, service-ca)
+    WH-->>API: Allowed / Denied + warnings
+    API-->>Op: Watch event<br/>HTTPS TLS, SA token
+    Op->>Reg: Fetch manifest / config labels (optional)<br/>HTTPS, falls back to HTTP, anonymous
+    Reg-->>Op: com.ogx.distribution.default-config
+    Op->>API: Apply ConfigMap, Deployment, Service, PVC,<br/>NetworkPolicy, HPA, PDB, monitoring, Ingress<br/>HTTPS TLS, SA token
+
+    Note over Op,OGX: Flow 2 - Status polling (every 5m, 10s while Initializing)
+    Op->>OGX: GET /v1/health, /v1/providers, /v1/version<br/>HTTP plaintext, no auth, 5s timeout
+    OGX-->>Op: Health, providers, version
+    Op->>API: Update OGXServer status<br/>HTTPS TLS, SA token
+
+    Note over Ing,Prov: Flow 3 - Legacy mode with externalAccess
+    User->>Ing: HTTPS 443, TLS (externalAccess Secret)<br/>No auth at ingress
+    Ing->>OGX: HTTP 8321, plaintext<br/>NetworkPolicy permits router namespaces
+    OGX->>Prov: Inference HTTP/HTTPS<br/>Provider API key
+    Prov-->>OGX: Completion
+    OGX-->>Ing: Response
+    Ing-->>User: Response
+
+    Note over Praxis,OGX: Flow 4 - Praxis-fronted request (Tech Preview)
+    User->>Praxis: HTTPS 443, TLS<br/>Praxis-authenticated user
+    Praxis->>OGX: HTTP 8321 (plaintext by default)<br/>x-user-id / x-tenant-id headers
+    OGX-->>Praxis: Response (owner-based access policy)
+    Praxis-->>User: Response
+
+    Note over Op,DB: Flow 5 - Praxis data migration
+    Op->>API: Create Job NAME-praxis-migration<br/>HTTPS TLS, SA token
+    API-->>Job: Schedule Job (3600s deadline)
+    Job->>DB: ogx migrate praxis (--dry-run, then live)<br/>PostgreSQL, TLS per connection string<br/>PRAXIS_DATABASE_URL from Secret
+    DB-->>Job: Migration result
+
+    Note over Prom,Op: Flow 6 - Monitoring
+    Prom->>OGX: GET /metrics 9464/TCP<br/>HTTP plaintext, no auth
+    Prom->>Op: GET /metrics 8443/TCP<br/>HTTPS (service-ca), Bearer token (TokenReview/SAR)

@@ -1,0 +1,134 @@
+llama-stack-provider-trustyai-garak - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llama-stack-provider-trustyai-garak.md
+
+Deployment: Batch Job container image (eval-hub adapter + KFP component image).
+No Services, Routes, Ingress or listening ports (io.openshift.expose-services="").
+All traffic is OUTBOUND from the Job pod or the KFP component pods.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  RHOAI PLATFORM CONTROL PLANE (Trusted)                                      │
+│                                                                              │
+│  [eval-hub service]                                                          │
+│     - Creates one Job per evaluation request                                 │
+│     - Mounts JobSpec ConfigMap at /etc/eval-job/spec.json                    │
+│     - Mounts model-auth Secret at /var/run/secrets/model/                    │
+│     - Injects eval-hub adapter sidecar (eval-hub >= 0.4.4)                   │
+│         │                                                                    │
+│         │ Kubernetes Job creation (no network listener in adapter)           │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  TENANT NAMESPACE (eval-hub Job namespace / KFP_NAMESPACE)                   │
+│  NetworkPolicy: none defined - unrestricted egress                           │
+│                                                                              │
+│  ┌──────────────── Adapter Job Pod ─────────────────────────────────────┐    │
+│  │ [GarakAdapter + garak subprocess]                                    │    │
+│  │  - Image: quay.io/rhoai/odh-trustyai-garak-lls-provider-dsp-rhel9    │    │
+│  │  - Entrypoint: python -m llama_stack_provider_trustyai_garak.evalhub │    │
+│  │  - USER root (Dockerfile.konflux:7) unless pod SCC overrides         │    │
+│  │  - Scratch: /tmp/.cache/trustyai_garak_scans (config.json holds      │    │
+│  │    real API keys until cleanup / GARAK_RETAIN_SCAN_ARTIFACTS=true)   │    │
+│  │      │                                                               │    │
+│  │      │ Port: 8080/TCP (localhost)                                    │    │
+│  │      │ Protocol: HTTP                                                │    │
+│  │      │ Encryption: None (pod-local)                                  │    │
+│  │      │ Auth: Bearer k8s_sa_token:ref / kfp_sa_token:ref placeholder  │    │
+│  │      ▼                                                               │    │
+│  │ [eval-hub sidecar proxy]                                             │    │
+│  │  - Swaps placeholder for real SA token                               │    │
+│  │  - Status/result callbacks; proxies KFP and Kubernetes API calls     │    │
+│  └──────────────────────────────────────────────────────────────────────┘    │
+│         │                                                                    │
+│         │ (a) Kubernetes API server                                          │
+│         │     Port: 443/TCP (KUBERNETES_SERVICE_PORT)                        │
+│         │     Protocol: HTTPS                                                │
+│         │     Encryption: TLS (SA ca.crt / SSL_CA_CERT)                      │
+│         │       !! verify_ssl=False if CA missing in KFP_AUTH_TOKEN path     │
+│         │     Auth: Bearer SA token / KFP_AUTH_TOKEN (or via sidecar)        │
+│         │     Purpose: GET Data Connection Secret; GET ConfigMap             │
+│         │             trustyai-service-operator-config (garak-provider-image)│
+│         │                                                                    │
+│         │ (b) KFP / Data Science Pipelines API (KFP_ENDPOINT)                │
+│         │     Port: deployment-specific                                      │
+│         │     Protocol: HTTP/HTTPS REST                                      │
+│         │     Encryption: TLS when HTTPS; KFP_VERIFY_SSL=false disables      │
+│         │     Auth: Bearer SA token / KFP_AUTH_TOKEN, or sidecar-injected    │
+│         │     Purpose: submit evalhub-garak-scan run; poll every 30s         │
+│         ▼                                                                    │
+│  [KFP component pods - same image]                                           │
+│     validate → resolve_taxonomy → sdg_generate → prepare_prompts →           │
+│     garak_scan → write_kfp_outputs                                           │
+│     - Data Connection Secret injected via use_secret_as_env                  │
+│     - model-auth Secret mounted at /mnt/model-auth (optional=True)           │
+│     - No resource requests set by the pipeline definition                    │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL / ENDPOINT-DEFINED SERVICES (Untrusted egress)                     │
+│         ▼                                                                    │
+│  [S3-compatible storage - AWS_S3_ENDPOINT]   (from Adapter and KFP pods)     │
+│     - Port: 443/TCP typical                                                  │
+│     - Protocol: HTTPS (endpoint-defined)                                     │
+│     - Encryption: TLS (botocore defaults, certifi CA bundle)                 │
+│     - Auth: AWS SigV4 (access key / secret)                                  │
+│     - Data: {s3_prefix}/{job_id}/execution-<random>/ (prefix isolation only) │
+│                                                                              │
+│  [OpenAI-compatible model endpoints]          (from garak, SDG, KFP pods)    │
+│     - Roles: target, judge, attacker, evaluator, SDG                         │
+│     - Port: endpoint-defined                                                 │
+│     - Protocol: HTTP/HTTPS (OpenAI API, POST)                                │
+│     - Encryption: TLS if HTTPS (endpoint-defined)                            │
+│     - Auth: Bearer API key; falls back to literal "DUMMY" if no secret       │
+│                                                                              │
+│  [OCI registry / MLflow]                      (from Adapter, optional)       │
+│     - Protocol: HTTPS, TLS                                                   │
+│     - Auth: eval-hub SDK-managed; api_key values redacted (***) on upload    │
+│                                                                              │
+│  [Hugging Face Hub / NLTK corpora]            (from garak runtime)           │
+│     - Port: 443/TCP, HTTPS, TLS                                              │
+│     - Auth: none / HF token; skipped if HF_HUB_CACHE pre-populated           │
+│     - NLTK_ALLOW_PROXIED_URLOPEN=1                                           │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ClusterRoles, Roles or RoleBindings defined in this repository.
+- The eval-hub adapter Job ServiceAccount requires (granted by eval-hub / operator):
+  - API Group: "" (core)  Resources: secrets     Verbs: get
+    Namespace: KFP namespace (Data Connection Secret)
+  - API Group: "" (core)  Resources: configmaps  Verbs: get
+    Namespace: redhat-ods-applications / opendatahub (trustyai-service-operator-config)
+  - Data Science Pipelines: create and get runs in KFP_NAMESPACE
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, AuthorizationPolicy or NetworkPolicy defined.
+
+Secrets:
+- Data Connection secret (KFP_S3_SECRET_NAME / kfp_config.s3_secret_name) - Opaque
+  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_S3_ENDPOINT, AWS_S3_BUCKET,
+  AWS_DEFAULT_REGION. Provisioned by user (OpenShift AI Data Connection). No rotation.
+- Model auth secret (model.auth.secret_ref, KFP default "model-auth") - Opaque
+  API_KEY, {ROLE}_API_KEY, api-key, kfp_url, kfp_sa_token, k8s_url, optional S3 keys.
+  Mounted at /var/run/secrets/model/ (simple) or /mnt/model-auth (KFP). User / eval-hub.
+  No rotation.
+- ServiceAccount token - projected kubernetes.io/service-account-token. Auto-rotated.
+  Used directly only with pre-sidecar eval-hub.
+- Environment credentials: KFP_AUTH_TOKEN, OPENAICOMPATIBLE_API_KEY, API_KEY,
+  AWS_SECRET_ACCESS_KEY. Rotation unknown.
+
+S3 credential resolution order (garak_adapter.py:895-1005):
+  1. In-cluster config  2. KFP_AUTH_TOKEN + API server env  3. eval-hub sidecar proxy
+  4. Keys in the model-auth secret  5. kubeconfig
+  (most failures logged at debug level only)
+
+TLS / Crypto:
+- No explicit TLS min version or cipher suites; Python ssl / OpenSSL defaults (RHEL 9.8).
+- TLS verification can be disabled: KFP_VERIFY_SSL=false; httpx tls_verify=false;
+  automatically for K8s API calls when CA file is missing.
+- No first-party weak crypto (SHA-256 used only for stable sample IDs).
+
+Security Observations:
+- Bearer token may be sent over unverified TLS to the K8s API (garak_adapter.py:962-966).
+- Missing model secret → "DUMMY" key, unauthenticated calls instead of failure.
+- Product image runs as root unless SCC overrides (upstream Containerfile uses UID 1001).
+- KFP mode falls back to hard-coded upstream image quay.io/trustyai/trustyai-garak-lls-provider-dsp@sha256:c960...
+  when the operator ConfigMap cannot be read (disconnected clusters at risk).
+- Jobs sharing a Data Connection can read each other's S3 artifacts (prefix isolation only).
+- garak subprocess launched with argument list, shell=False.

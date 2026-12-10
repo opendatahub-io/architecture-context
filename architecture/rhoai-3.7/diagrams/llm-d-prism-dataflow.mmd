@@ -1,0 +1,47 @@
+sequenceDiagram
+    autonumber
+    participant B as Browser / SPA
+    participant CLI as prism-results CLI / CI
+    participant Edge as Cloud Run Edge<br/>443/TCP HTTPS TLS (Google-managed)
+    participant P as Prism Express<br/>8080/TCP HTTP
+    participant GH as GitHub<br/>github.com / api.github.com 443/TCP
+    participant GCS as Google Cloud Storage<br/>storage.googleapis.com 443/TCP
+    participant S3 as S3-compatible store<br/>443/TCP (optional)
+    participant GIQ as GKE Recommender<br/>gkerecommender.googleapis.com 443/TCP
+
+    Note over B,GCS: Flow 1 - View dashboards (public data)
+    B->>Edge: GET /, /api/config, /api/prefix-cache/data<br/>HTTPS, no auth
+    Edge->>P: HTTP 8080 (internal to Cloud Run)
+    P->>GCS: Read llm-d-benchmarks/*<br/>HTTPS, server ADC Bearer
+    GCS-->>P: Benchmark reports
+    P-->>B: SPA assets + aggregated JSON
+    B->>GCS: Direct public reads (also *.s3.amazonaws.com, Drive API)<br/>HTTPS, none / Google API key
+
+    Note over B,GH: Flow 2 - GitHub sign-in (state not validated)
+    B->>P: GET /api/auth/github/login?state=... (HTTPS)
+    P-->>B: 302 to github.com/login/oauth/authorize
+    B->>GH: Authorize (read:user read:org)<br/>GitHub user login
+    GH-->>B: 302 to /api/auth/github/callback?code=...
+    B->>P: GET /api/auth/github/callback?code=...
+    P->>GH: POST /login/oauth/access_token<br/>Client ID + secret
+    GH-->>P: access + refresh tokens
+    P-->>B: Redirect /?view=manage-benchmarks#access_token=...<br/>stored in localStorage
+
+    Note over B,S3: Flow 3 - Submit and review a result
+    CLI->>P: POST /api/results (body up to 50 MB)<br/>X-Prism-Github-Token
+    P->>GH: GET /user, /orgs/{org}/memberships/{user}<br/>User GitHub Bearer (re-validated on writes)
+    GH-->>P: identity + org role
+    P->>GCS: Read prism-iam/github-*-allowlist.txt<br/>ADC (or S3 via SigV4)
+    GCS-->>P: allowlists (fail closed on error)
+    P->>GCS: Write <prefix><runId>.v1.json<br/>state submitted_pending_review
+    P-->>CLI: 201 runId (server-generated UUID)
+    B->>P: POST /api/results/:runId/review<br/>GitHub token (admin)
+    P->>S3: (S3 mode) update metadata to public<br/>AWS SigV4
+    P->>GCS: (GCS mode) update metadata to public<br/>ADC
+    P-->>B: 200 OK
+
+    Note over B,GIQ: Flow 4 - GIQ proxy (no Prism auth)
+    B->>P: ANY /api/giq/v1/profiles:fetch<br/>no auth (optional user Bearer)
+    P->>GIQ: Forward any method/path<br/>Server ADC Bearer + X-Goog-User-Project
+    GIQ-->>P: Profiles / benchmark data
+    P-->>B: Response

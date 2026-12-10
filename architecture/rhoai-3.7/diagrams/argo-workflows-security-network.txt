@@ -1,0 +1,123 @@
+ARGO-WORKFLOWS (RHOAI 3.7) - SECURITY NETWORK DIAGRAM
+Source: architecture/rhoai-3.7/argo-workflows.md (commit 716e311, branch rhoai-3.7)
+RHOAI ships only: workflow-controller + argoexec (Konflux, UBI 10, non-root).
+argo-server / argo CLI / UI are upstream-only and NOT built by RHOAI on this branch.
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  RHOAI PLATFORM (Internal)                                               │
+│                                                                          │
+│  [DSP API server] (inferred)            [Prometheus / UWM]               │
+│         │                                        │                       │
+│         │ Port: 6443/TCP                         │ Port: 9090/TCP        │
+│         │ Protocol: HTTPS                        │ Protocol: HTTP        │
+│         │ Encryption: TLS 1.2+                   │   (HTTPS if           │
+│         │ Auth: ServiceAccount token             │   metricsConfig.secure│
+│         │ Action: create Workflow CR             │   - self-signed cert) │
+│         ▼                                        │ Auth: NONE            │
+├──────────────────────────────────────────────────┼───────────────────────┤
+│  KUBERNETES CONTROL PLANE                        │                       │
+│                                                  │                       │
+│  [Kubernetes API]  6443/TCP HTTPS/WSS TLS 1.2+   │                       │
+│         ▲          ▲            ▲                │                       │
+│         │          │            │                │                       │
+│  argo SA token   pod SA token  workflow SA token │                       │
+│  (watch CRs,     (create/patch (patch            │                       │
+│   create Pods,    WorkflowTask- WorkflowTaskSet  │                       │
+│   PDBs, CMs,      Result)       status)          │                       │
+│   leases, events)                                │                       │
+├─────────┼──────────┼────────────┼────────────────┼───────────────────────┤
+│  WORKLOAD NAMESPACE (DSPA ns; --namespaced per-DSPA instance, inferred)  │
+│         │          │            │                ▼                       │
+│  [workflow-controller] ◄──────────────────────────                       │
+│  - ServiceAccount: argo                                                  │
+│  - Image: quay.io/rhoai/odh-data-science-pipelines-argo-                 │
+│           workflowcontroller-rhel10   (UID 8737)                         │
+│  - :9090/TCP /metrics          HTTP, no auth, no Service in repo         │
+│  - :6060/TCP /healthz          HTTP, no auth                             │
+│  - :6060/TCP /debug/pprof/*    HTTP, no auth (only if ARGO_PPROF=true)   │
+│  - Leader election Lease: workflow-controller[-<instanceID>]             │
+│         │                                                                │
+│         │ creates (via K8s API)                                          │
+│         ▼                                                                │
+│  [Workflow step Pods + argoexec init/wait/emissary]                      │
+│  - ServiceAccount: workflow spec serviceAccountName                      │
+│  - Image: quay.io/rhoai/odh-data-science-pipelines-argo-                 │
+│           argoexec-rhel10   (UID 2000)                                   │
+│  - Listening ports: none (outbound only)                                 │
+│         │                                                                │
+│  [argoexec agent pod] (HTTP/plugin templates)                            │
+│  - CA bundle: Secret argo-workflows-agent-ca-certificates                │
+│    mounted at /etc/ssl/certs/ca-certificates/                            │
+│         │                                                                │
+│         │ Port: 443 or 9000/TCP   Protocol: HTTPS/HTTP                   │
+│         │ Encryption: TLS configurable (`insecure` flag on repo)         │
+│         │ Auth: Access key / IRSA from Secret                            │
+│         ▼                                                                │
+├──────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL / DATA SERVICES                                                │
+│                                                                          │
+│  [S3 / MinIO object store]  443 or 9000/TCP  - pipeline artifacts, logs  │
+│  [GCS / Azure / OSS / HDFS / Git]  443, 8020, 22  TLS/Kerberos/SSH       │
+│       - per-repo credentials (alternative artifact drivers)              │
+│  [Archive DB - optional]  5432 PostgreSQL / 3306 MySQL                   │
+│       - controller only; Secret credentials; TLS configurable            │
+│  [User HTTP targets]  any port, HTTP/HTTPS, user-defined auth            │
+│       - agent pod; per-template insecureSkipVerify allowed               │
+└──────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  UPSTREAM ONLY (in repo manifests; NOT shipped by RHOAI)                 │
+│                                                                          │
+│  [argo-server]  Service: ClusterIP 2746/TCP → 2746                       │
+│  - HTTPS (gRPC + grpc-gateway REST), TLS 1.2+                            │
+│  - Self-signed ECDSA cert unless --tls-certificate-secret-name set       │
+│  - Internal gateway→gRPC loopback uses InsecureSkipVerify=true           │
+│  - Auth (Gatekeeper): client (Bearer/Basic, default) | server SA | sso   │
+│  - /api/v1/events webhooks: GitHub/GitLab/Bitbucket signature check      │
+│         │ 6443/TCP HTTPS → Kubernetes API (caller or argo-server token)  │
+│         │ 443/TCP HTTPS → OIDC issuer (client secret; skip-verify opt.)  │
+└──────────────────────────────────────────────────────────────────────────┘
+
+Ingress:  None. No Route, Ingress, HTTPRoute or Gateway in repository manifests.
+NetworkPolicy: None defined. Controller ports 6060/9090 reachable by any pod.
+Service Mesh: Not used / not configured by this component.
+
+RBAC Summary (upstream manifests/cluster-install; DSPO renders namespace-scoped equivalents):
+- ClusterRole: argo-cluster-role  (bound to SA argo via ClusterRoleBinding argo-binding)
+  - core: pods, pods/exec                       create,get,list,watch,update,patch,delete
+  - core: configmaps                            get,watch,list
+  - core: persistentvolumeclaims(+finalizers)   create,update,delete,get
+  - core: serviceaccounts                       get,list
+  - core: events                                create,patch
+  - core: secrets [argo-workflows-agent-ca-certificates]  get
+  - policy: poddisruptionbudgets                create,get,delete
+  - argoproj.io: workflows, workflowtasksets, workflowartifactgctasks (+finalizers)
+                                                get,list,watch,update,patch,delete,create
+  - argoproj.io: workflowtemplates, clusterworkflowtemplates  get,list,watch
+  - argoproj.io: workflowtaskresults            list,watch,deletecollection
+  - argoproj.io: cronworkflows(+finalizers)     get,list,watch,update,patch,delete
+- Role: argo-role (RoleBinding argo-binding, install ns)
+  - coordination.k8s.io: leases                 create,get,update
+  - core: secrets                               get
+- ClusterRole: argo-server-cluster-role (SA argo-server; upstream only)
+  - core: configmaps get,watch,list; secrets get,create;
+    pods, pods/exec, pods/log get,list,watch,delete; events watch,create,patch;
+    serviceaccounts get,list,watch
+  - argoproj.io: eventsources, sensors, workflows, workfloweventbindings,
+    workflowtemplates, cronworkflows, clusterworkflowtemplates   full CRUD
+- argo-aggregate-to-{view,edit,admin}: Argo CRs aggregated into default roles
+RISK: cluster-install grants SA argo cluster-wide pods/exec create/delete.
+
+Secrets:
+- argo-workflows-agent-ca-certificates (Opaque) - custom CA for agent pods; admin/operator; no rotation
+- --tls-certificate-secret-name (kubernetes.io/tls) - argo-server cert (upstream); self-signed if absent
+- Artifact repository credentials (Opaque) - S3 access/secret key; DSPO/admin; no rotation
+- Persistence DB credentials (Opaque) - archive DB user/password; admin/DSPO; no rotation
+- argo-server-sso (Opaque, quick-start) - OIDC client id/secret
+
+TLS / Crypto Posture:
+- Min TLS 1.2 (override TLS_MIN_VERSION); no cipher-suite pinning; NextProtos h2
+- FIPS: CGO_ENABLED=0 GOFIPS140=v1.0.0 -tags no_openssl (Go native FIPS 140-3 module,
+  statically linked; NOT OpenSSL-backed) - check-payload exception/policy needed
+- InsecureSkipVerify paths: argo-server loopback; self-signed config; user-controlled on
+  HTTP templates (agent), SSO OIDC client, CLI

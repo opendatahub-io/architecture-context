@@ -1,0 +1,49 @@
+sequenceDiagram
+    autonumber
+    participant User as User / Dashboard
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Op as feast-operator
+    participant Cron as CronJob (oc)
+    participant Client as Model server / Workbench
+    participant Online as Online Server<br/>6567/TCP HTTPS
+    participant Reg as Registry<br/>6571/TCP gRPC TLS
+    participant IdP as OIDC IdP JWKS<br/>443/TCP
+    participant OnStore as Online Store<br/>Redis/Postgres
+    participant OffStore as Offline Store / Object Storage
+    participant Router as OpenShift Router<br/>443/TCP
+    participant KRP as kube-rbac-proxy<br/>8443/TCP TLS
+    participant DRS as Data Registry Server<br/>127.0.0.1:6572
+    participant PG as PostgreSQL<br/>5432/TCP
+
+    Note over User,Reg: Flow 1 - FeatureStore reconciliation
+    User->>K8s: Create FeatureStore CR<br/>TLS 1.2+, User token / RBAC
+    Op->>K8s: Watch CR, read Secrets, create Deployment/Services/Routes/RBAC/NetworkPolicies/CronJob<br/>TLS 1.2+, SA token
+    Note over Reg: Init container runs feast apply<br/>gRPC 6570, TLS (service-CA), intra-comm JWT
+
+    Note over Client,OnStore: Flow 2 - Online feature retrieval
+    Client->>Online: POST /get-online-features (443 to 6567)<br/>TLS service-CA, Bearer SA token or OIDC JWT
+    Online->>K8s: TokenReview (K8s authz)<br/>TLS, SA token
+    Online->>IdP: JWKS fetch (OIDC authz)<br/>TLS
+    Online->>Reg: Cached registry refresh<br/>gRPC TLS, intra-comm HS256 JWT
+    Reg-->>Online: Feature definitions
+    Online->>OnStore: Read features<br/>TCP, configurable TLS, store credentials
+    OnStore-->>Online: Feature values
+    Online-->>Client: JSON features
+
+    Note over Cron,OffStore: Flow 3 - Scheduled materialization
+    Cron->>K8s: pods/exec into Feast pod<br/>HTTPS/WSS TLS 1.2+, CronJob SA token
+    Note over Online: Feast container runs materialize-incremental (optionally via Ray/Spark)
+    Online->>OffStore: Read historical data<br/>HTTPS/TCP, store credentials
+    Online->>OnStore: Write materialized features<br/>TCP, store credentials
+
+    Note over Router,PG: Flow 4 - Data Registry access
+    Client->>Router: HTTPS /v1/{project}/namespaces/...<br/>TLS, Bearer user token
+    Router->>KRP: Reencrypt (service-CA)<br/>Bearer passthrough
+    KRP->>K8s: TokenReview + SAR on dataregistry.opendatahub.io/registries<br/>auth-delegator SA
+    KRP->>DRS: HTTP loopback (no TLS)<br/>X-Remote-User + Bearer
+    DRS->>K8s: SAR per namespace/table/volume<br/>caller's token
+    DRS->>PG: Query metadata<br/>TCP, configurable sslmode, DB credentials
+    PG-->>DRS: Rows
+    DRS-->>KRP: JSON (SAR-filtered)
+    KRP-->>Router: Response
+    Router-->>Client: Response

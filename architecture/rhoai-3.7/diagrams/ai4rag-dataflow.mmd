@@ -1,0 +1,38 @@
+sequenceDiagram
+    autonumber
+    participant KFP as KFP pipeline step<br/>(AutoRAG component)
+    participant Lib as ai4rag<br/>AI4RAGExperiment (in-process)
+    participant Pool as Extraction workers<br/>subprocess IPC
+    participant S3 as S3-compatible storage<br/>443/TCP HTTPS
+    participant HF as Hugging Face Hub<br/>443/TCP HTTPS
+    participant MaaS as MaaS / OpenAI-compatible<br/>443/TCP HTTPS
+    participant VS as Vector store<br/>Milvus 19530 / pgvector 5432 / Neo4j 7687
+    participant EH as Event handler<br/>local files / KFP outputs
+
+    Note over KFP,EH: Flow 1 - Document ingestion and extraction
+    KFP->>Lib: Start experiment (env-var secrets, mounted CA bundle)
+    Lib->>S3: GET/LIST documents + benchmark<br/>TLS (verified), AWS SigV4 keys
+    S3-->>Lib: Objects
+    opt Connected and no DOCLING_ARTIFACTS_PATH / HF_MODEL_DIR
+        Lib->>HF: Download RapidOCR PP-OCRv4 + whisper-tiny<br/>TLS, no auth, pinned revision
+        HF-->>Lib: Model artifacts
+    end
+    Lib->>Pool: Convert docs (Docling / OCR / ASR)<br/>pipes, no network
+    Pool-->>Lib: DoclingDocument text
+
+    Note over KFP,EH: Flow 2 - Models Pre-Selection and HPO evaluation loop
+    Lib->>MaaS: GET /v1/models<br/>TLS (verified), Bearer API key
+    MaaS-->>Lib: Available models (search space prepared)
+    loop For each RAG Pattern candidate (GAM / random optimizer)
+        Lib->>MaaS: POST /v1/embeddings<br/>Bearer API key
+        MaaS-->>Lib: Vectors
+        Lib->>VS: Create collection ai4rag_ts_random, index chunks<br/>TLS for non-local, plaintext/opportunistic allowed for *.cluster.local<br/>Token / password
+        Lib->>VS: Retrieve (dense + BM25 / tsvector / graph)
+        VS-->>Lib: Context chunks
+        Lib->>MaaS: POST /v1/chat/completions<br/>answer generation (+ Neo4j KG extraction)
+        MaaS-->>Lib: Answers
+        Lib->>MaaS: POST /v1/chat/completions (judge model)<br/>LLM-as-a-Judge / RAGAS
+        MaaS-->>Lib: Scores
+        Lib->>EH: Pattern evaluation results<br/>in-process / filesystem
+    end
+    EH-->>KFP: Best RAG Pattern, leaderboard data

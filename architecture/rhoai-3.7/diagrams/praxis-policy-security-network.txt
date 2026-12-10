@@ -1,0 +1,156 @@
+praxis-policy (Praxis Policy Engine, PPE) - Security Network Diagram
+Source: architecture/rhoai-3.7/praxis-policy.md
+Repository: https://github.com/praxis-proxy/policy (main @ aa43e73, v0.8.0+)
+
+NOTE: PPE is a Rust LIBRARY embedded in the Praxis gateway process. It opens NO
+listeners and defines no Services, Ingress, RBAC, Secrets objects or images.
+Ingress, TLS termination, service exposure, RBAC and image hardening belong to
+the host (Praxis gateway). PPE's network surface = outbound calls made by the
+builtins that the host enables through Cargo features. Each egress below only
+exists if that builtin is enabled AND configured.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / CALLERS (Untrusted)                                              │
+│                                                                              │
+│  [Agent / MCP Client]                                                        │
+│         │                                                                    │
+│         │ Port: Host-defined (Praxis listener)                               │
+│         │ Protocol: HTTP (JSON-RPC, MCP)                                     │
+│         │ Encryption: Host-defined (TLS terminated at gateway)               │
+│         │ Auth: Bearer JWT (+DPoP) / API key / HTTP Basic /                  │
+│         │       K8s SA token (TokenReview) / opaque token (introspection)    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  HOST PROCESS: Praxis Gateway (praxis-proxy/praxis)                          │
+│                                                                              │
+│  Filter chain: mcp → policy → router → load_balancer                         │
+│                                                                              │
+│  [policy filter] ── in-process Rust API ──► [PPE PolicyEngine]               │
+│    - identity.resolve       : resolve caller identity                        │
+│    - authorization          : APL predicates → Cedar / CEL / OPA (embedded)  │
+│                               or Kubernetes SAR (remote)                     │
+│    - token.delegate         : RFC 8693 exchange / Vault credential           │
+│    - elicit                 : OIDC CIBA out-of-band approval                 │
+│    - cmf.*_post_invoke      : result redaction, session taint                │
+│    - audit seam             : audit event per decision                       │
+│    - Deny → JSON-RPC error -32001                                            │
+│    - Fail-closed: policy.crypto_failed, SAR on_error=deny, unknown `kind`    │
+│      fails policy load, FIPS init fails if SHA-256 provider missing          │
+│                                                                              │
+│  All PPE HTTP egress goes through the host-injected HttpTransport            │
+│  (Praxis: pingora; Praxis builds WITHOUT `http-hyper`).                      │
+│  Optional HyperTransport (other hosts): rustls+ring, TLS 1.2/1.3,            │
+│  webpki-roots, SSRF-refusing DNS resolver (loopback, RFC1918, link-local,    │
+│  cloud metadata blocked unless explicitly allowed).                          │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  EGRESS │ (only for enabled builtins)                                        │
+│         │                                                                    │
+│         ├──► [OIDC issuer JWKS / discovery]          identity/jwt            │
+│         │      Port: 443/TCP  Protocol: HTTPS                                │
+│         │      Encryption: TLS 1.2+ (HTTPS required unless insecure_http)    │
+│         │      Auth: None                                                    │
+│         │                                                                    │
+│         ├──► [OAuth token endpoint]   delegator/oauth, metadata/http OAuth2  │
+│         │      Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │      Auth: Client credentials                                      │
+│         │                                                                    │
+│         ├──► [OAuth introspection endpoint]   oauth/introspection            │
+│         │      Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │      Auth: Client credentials                                      │
+│         │                                                                    │
+│         ├──► [OIDC CIBA backchannel + token endpoint]   elicitation/ciba     │
+│         │      Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │      Auth: Client credentials (+ auth_req_id when polling)         │
+│         │                                                                    │
+│         ├──► [Kubernetes API server]   kubernetes-token-review, -sar         │
+│         │      Port: 443/TCP (6443)  Protocol: HTTPS (require_https_url)     │
+│         │      Encryption: TLS                                               │
+│         │      Auth: Bearer reviewer token (env or rotating projected file)  │
+│         │      Paths: /apis/authentication.k8s.io/v1/tokenreviews            │
+│         │             /apis/authorization.k8s.io/v1/subjectaccessreviews     │
+│         │                                                                    │
+│         ├──► [HashiCorp Vault]   delegator/vault, vault secret provider      │
+│         │      Port: 8200/TCP  Protocol: HTTPS  Encryption: TLS 1.2+         │
+│         │      Auth: AppRole / token                                         │
+│         │                                                                    │
+│         ├──► [Valkey / Redis]   session taint, CIBA correlation store        │
+│         │      Port: 6379/TCP  Protocol: RESP (rediss://)                    │
+│         │      Encryption: TLS (rustls), mandatory for non-localhost         │
+│         │      Auth: Password / ACL                                          │
+│         │      (direct redis client, not via HttpTransport)                  │
+│         │                                                                    │
+│         ├──► [HTTP API-key / user directories]   identity/api-key, basic     │
+│         │      Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │      Auth: Configurable                                            │
+│         │                                                                    │
+│         ├──► [Metadata sources]   metadata/http                              │
+│         │      Port: 443/TCP  Protocol: HTTPS  Encryption: TLS 1.2+          │
+│         │      Auth: Bearer / OAuth2 client credentials                      │
+│         │      ETag caching, circuit breaker                                 │
+│         │                                                                    │
+│         └──► [Limitador]   experimental-quota (EXPERIMENTAL)                 │
+│                Port: 8080/TCP  Protocol: HTTP/gRPC-HTTP                      │
+│                Encryption: Host-dependent   Auth: None                       │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  UPSTREAM (via Praxis router/load_balancer, not PPE)                         │
+│                                                                              │
+│  [MCP Tool Backend]                                                          │
+│    Port: Backend-defined   Protocol: HTTP(S)   Encryption: Backend-defined   │
+│    Auth: Delegated, audience-scoped token (from PPE token.delegate)          │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No RBAC manifests in this repository.
+- If kubernetes-token-review and/or kubernetes-sar are enabled, the reviewer
+  token's identity needs (granted by the host deployment):
+  - API Group: authentication.k8s.io   Resource: tokenreviews          Verb: create
+  - API Group: authorization.k8s.io    Resource: subjectaccessreviews  Verb: create
+
+Service Mesh Configuration:
+- None defined in this repository (host-controlled).
+
+Secrets (resolved via `secret:` references; providers: env, file (cap-std,
+beneath base_dir), vault KV v2; held as Zeroizing<String>; reload without
+replacing policy):
+- Kubernetes reviewer token (projected SA token file or env) - TokenReview/SAR
+  bearer; provisioned by host deployment; auto-rotated (re-read on refresh_secs)
+- OAuth client credentials (env/file/vault) - token exchange, introspection,
+  CIBA, metadata OAuth; operator/host config; no auto-rotate
+- Vault AppRole role_id / secret_id (env/file/literal; literal requires
+  allow_insecure_literal: true) - Vault auth; no auto-rotate
+- Valkey password (env/file/vault) - session store auth; no auto-rotate
+- JWT static keys / API-key & htpasswd directories (file) - verification keys,
+  credential directories; no auto-rotate
+- OCSF audit signing key (PKCS#8 PEM, reference plugin) - DSSE signature on
+  audit hash chain (ECDSA P-256); no auto-rotate
+
+Authentication & Authorization:
+- Host-routed MCP tool/prompt/resource/LLM calls: JWT (+DPoP, OIDC discovery),
+  API key, HTTP Basic, K8s TokenReview, OAuth introspection at identity.resolve;
+  APL authorization.pre_invocation → Cedar / CEL / OPA / K8s SAR PDPs
+- Host-routed plain HTTP: same identity builtins; http.request/http.response
+  hooks; APL http: routes
+- Upstream calls: delegated token (RFC 8693 or Vault) via token.delegate
+- Sensitive operations: OIDC CIBA approval via elicit hook
+- All decisions: audit event; optional OCSF hash-chained attestation
+
+Crypto / FIPS:
+- Backends (mutually exclusive): crypto-rustcrypto (default: sha2, hmac,
+  argon2/bcrypt/sha-crypt) | fips (OpenSSL 3 FIPS provider: SHA-256, DRBG,
+  RSA/ECDSA verify with jwt-openssl-fips)
+- jwt-openssl-fips: RS/PS256-512, ES256/384 only; HS* and EdDSA refused;
+  RSA 2048-8192, P-256/P-384
+- Outside FIPS profile: basic (no FIPS path), jwt (AWS-LC), oauth delegation
+  (RustCrypto HMAC cache key), vault delegation (sha2), valkey and http-hyper
+  (ring via rustls); HMAC-keyed provenance refused under fips
+- Guards: `make check-fips-graph` (CI), crypto_capability_report()
+  .fips_profile_is_safe() (runtime)
+- Whether the RHOAI Praxis build selects `fips` cannot be determined from
+  this repository.
+
+State / Multi-replica:
+- Session taint and CIBA approvals in process memory by default; Valkey is the
+  only shared-state backend (distinct key_prefix needed per host when shared).
+- Decision caches (moka) are per process.

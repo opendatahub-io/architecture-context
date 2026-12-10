@@ -1,0 +1,163 @@
+trainer-operator - Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/trainer-operator.md (commit eb0737f, operand Kubeflow Trainer 2.3.0)
+Scope: No Routes, Ingress, Gateway or HTTPRoute exist. No service mesh is used. All traffic is in-cluster.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  PLATFORM OPERATOR                                                           │
+│                                                                              │
+│  [rhods-operator]                                                            │
+│  - Creates Trainer/default-trainer (cluster-scoped singleton, CEL-enforced)  │
+│  - Injects APPLICATIONS_NAMESPACE and RELATED_IMAGE_* env into the operator  │
+│  - Owns ConfigMap odh-trainer-config (platformVersion)                       │
+│         │                                                                    │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+            │
+│         │ Auth: ServiceAccount token                                         │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [Kubernetes API server] 6443/TCP HTTPS, TLS 1.2+                            │
+│  - apiservers.config.openshift.io/cluster: cluster TLS security profile      │
+│         ▲                                    │                               │
+│         │ Port: 6443/TCP                     │ Port: 443/TCP -> 9443/TCP     │
+│         │ Protocol: HTTPS                    │ Protocol: HTTPS               │
+│         │ Encryption: TLS 1.2+               │ Encryption: TLS (operand cert)│
+│         │ Auth: SA token                     │ Admission webhooks            │
+│         │ (watch, SSA apply, discovery,      │ failurePolicy: Fail           │
+│         │  dynamic client, GC,               │                               │
+│         │  TokenReview/SAR)                  ▼                               │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: trainer-operator-system                                          │
+│                                                                              │
+│  [trainer-operator-controller-manager] Deployment, 1 replica                 │
+│  - ServiceAccount: trainer-operator-controller-manager                       │
+│  - Image: rhoai/odh-trainer-operator-rhel9 (UID 65532, restricted SCC)       │
+│  - No leader election; restarts itself on a TLS profile/adherence change     │
+│  - Listeners:                                                                │
+│      8443/TCP HTTPS /metrics                                                 │
+│        TLS: cluster APIServer TLS profile (per adherence policy), else       │
+│             OpenShift Intermediate (min TLS 1.2); HTTP/2 NextProtos set      │
+│        Cert: trainer-operator-metrics-tls (service-ca), reloaded per         │
+│              handshake                                                       │
+│        Auth: Bearer -> TokenReview + SubjectAccessReview (get /metrics)      │
+│        NOTE: --metrics-secure=false disables both TLS and auth               │
+│      8081/TCP HTTP /healthz /readyz - unauthenticated (kubelet probes)       │
+│  - Service: trainer-operator-controller-manager-metrics-service              │
+│      ClusterIP 8443/TCP -> 8443                                              │
+│  - NetworkPolicy (ingress): 8443 from same namespace, openshift-monitoring,  │
+│      openshift-user-workload-monitoring, redhat-ods-monitoring               │
+│  - No egress NetworkPolicy                                                   │
+│         ▲                                                                    │
+│         │ Port: 8443/TCP   Protocol: HTTPS   Encryption: TLS (service-ca)    │
+│         │ Auth: Bearer token                                                 │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  MONITORING (openshift-monitoring / redhat-ods-monitoring)                   │
+│                                                                              │
+│  [Prometheus] (SA prometheus-k8s)                                            │
+│         │                                                                    │
+│         │ Port: 8443/TCP   Protocol: HTTPS                                   │
+│         │ Encryption: TLS (operand cert; CA from kubeflow-trainer-webhook-   │
+│         │             cert secret)                                           │
+│         │ Auth: Bearer token (trainer-metrics-reader bound to prometheus-k8s)│
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: Trainer spec.appNamespace (default: opendatahub)                 │
+│                                                                              │
+│  [kubeflow-trainer-controller-manager] operand, Kubeflow Trainer 2.3.0       │
+│  - ServiceAccount: kubeflow-trainer-controller-manager                       │
+│  - Service kubeflow-trainer-controller-manager (ClusterIP):                  │
+│      8443/TCP monitoring-port (HTTPS, metrics auth enabled)                  │
+│      443/TCP -> 9443/TCP webhook (HTTPS)                                     │
+│  - 10443/TCP status server (HTTPS)                                           │
+│  - TLS: translated cluster profile injected by the operator into             │
+│         controller_manager_config.yaml tls: (RC4 and TLS 1.3 suites dropped);│
+│         rollout via trainer.platform.opendatahub.io/tls-config-hash          │
+│  - NetworkPolicies:                                                          │
+│      ingress 9443 from ANY source                                            │
+│      ingress 10443 from pods labelled training.kubeflow.org/job-name         │
+│              in ANY namespace                                                │
+│      ingress 8443 from openshift-monitoring                                  │
+│      egress  allow-all (egress: - {})                                        │
+│         │                                                                    │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+            │
+│         │ Auth: SA token (reconciles TrainJobs into JobSets)                 │
+│         ▼                                                                    │
+│  [Kubernetes API server]                                                     │
+│         ▲                                                                    │
+│         │ Port: 10443/TCP  Protocol: HTTPS   Encryption: TLS                 │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACES                                                             │
+│                                                                              │
+│  [Training pods] (JobSet workloads created from user TrainJobs)              │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: trainer-operator-manager-role
+  (bound by ClusterRoleBinding trainer-operator-manager-rolebinding to
+   SA trainer-operator-system/trainer-operator-controller-manager)
+  Broad because RBAC escalation prevention requires a superset of the operand's
+  permissions:
+  - core: configmaps, secrets, services - full CRUD; namespaces - create/get/list/
+    patch/update/watch; pods - get/list; limitranges - get/list/watch;
+    serviceaccounts - create/list/watch, plus delete/get/patch/update limited to
+    kubeflow-trainer-controller-manager and kubeflow-trainer-cache-initializer
+  - core, events.k8s.io: events - create/patch/update/watch
+  - admissionregistration.k8s.io: mutating/validatingwebhookconfigurations - CRUD
+  - apiextensions.k8s.io: customresourcedefinitions - create/get/list/patch/update/watch
+  - apps: deployments - CRUD
+  - authentication.k8s.io tokenreviews / authorization.k8s.io subjectaccessreviews - create
+  - components.platform.opendatahub.io: trainers (+status, finalizers)
+  - config.openshift.io: apiservers - get/list/watch; clusterversions - get
+  - coordination.k8s.io: leases - create/get/list/update
+  - image.openshift.io: imagestreams - CRUD
+  - jobset.x-k8s.io: jobsets - CRUD
+  - monitoring.coreos.com: podmonitors, prometheusrules, servicemonitors - CRUD
+  - networking.k8s.io: networkpolicies - create/get/list/patch/update/watch
+  - rbac.authorization.k8s.io: clusterroles/clusterrolebindings/roles/rolebindings -
+    create/list/watch (unrestricted); delete/get/patch/update limited by resourceNames
+    to kubeflow-trainer-*, training-*, trainer-metrics-reader, trainer-tls-profile,
+    kubeflow-trainer-public
+  - scheduling.volcano.sh / scheduling.x-k8s.io: podgroups - CRUD
+  - trainer.kubeflow.org: clustertrainingruntimes, trainingruntimes, trainjobs - CRUD;
+    optimizationjobs - get/list/patch/update/watch; status and finalizers subresources
+  - Read-only: node.k8s.io runtimeclasses, scheduling.k8s.io priorityclasses,
+    operator.openshift.io jobsetoperators, olm clusterextensions, operators.coreos.com
+    operatorconditions
+  - Non-resource URL /metrics - get
+- ClusterRole: trainer-operator-metrics-reader - /metrics get
+- ClusterRole: trainer-operator-trainer-admin-role / trainer-operator-trainer-viewer-role
+  - trainers CRUD / read-only
+- Operand (rendered): trainer-tls-profile (apiservers get name=cluster, list, watch)
+  bound to kubeflow-trainer-controller-manager; trainer-metrics-reader bound to
+  openshift-monitoring/prometheus-k8s; training-edit / training-admin / training-view
+  user roles (ONLY training-view aggregates to view)
+
+Service Mesh Configuration:
+- None. No PeerAuthentication or AuthorizationPolicy. Transport security comes from
+  per-listener TLS (service-ca for the operator, a self-managed cert for the operand).
+
+Secrets:
+- trainer-operator-metrics-tls (kubernetes.io/tls) - operator metrics serving cert,
+  service-ca operator, auto-rotated (reloaded per TLS handshake)
+- kubeflow-trainer-webhook-cert (Opaque, generated empty) - operand webhook cert and
+  ServiceMonitor CA, operand-managed (certManagement.enable: true), auto-rotated
+- metrics-server-cert (TLS) - referenced only by the unused config/prometheus patch
+  (not deployed)
+
+FIPS / Crypto:
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, dynamic link, runtime base
+  registry.redhat.io/ubi9/ubi-minimal-pqc:9.8 (digest-pinned)
+- No InsecureSkipVerify, MD5 or SHA1 in non-test code. sha256 is used for the operand
+  config hash.
+- Risk: if the cluster Old TLS profile is honored, the operand may get legacy
+  suites (e.g. 3DES)
+
+Security Observations:
+- Operand webhook port 9443 is open to any source; the operand egress policy is allow-all
+- Operand status server 10443 is reachable from training pods in any namespace
+- The operator SA is highly privileged cluster-wide (CRDs, webhooks, secrets, RBAC create)
+- Without APPLICATIONS_NAMESPACE the operator cache watches all namespaces
+- Some ClusterTrainingRuntimes keep :latest / :odh-3.5 image defaults; disconnected
+  installs need RELATED_IMAGE_* for every runtime
+- Build hermeticity: no rpms.lock.yaml, no Hermeto prefetch; go.sum is present

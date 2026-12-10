@@ -1,0 +1,46 @@
+sequenceDiagram
+    autonumber
+    participant User as User / ai-gateway tooling
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS TLS1.2+
+    participant Op as llm-d-batch-gateway-operator<br/>SA llm-d-batch-gateway-operator
+    participant Charts as Embedded Helm charts<br/>/charts/*
+    participant Prom as Prometheus<br/>openshift-monitoring / redhat-ods-monitoring
+    participant Client as Batch API Client
+    participant GW as Platform Gateway / auth proxy<br/>443/TCP HTTPS
+    participant API as lbg-apiserver<br/>8000/TCP HTTP(S)
+    participant Proc as processor
+    participant Back as PostgreSQL 5432 / Redis 6379<br/>S3/GCS 443
+    participant Async as async-processor
+    participant IGW as Inference gateway / InferencePool
+
+    Note over User,Charts: Flow 1: LLMBatchGateway reconciliation
+    User->>K8s: Create LLMBatchGateway<br/>User token + RBAC
+    Op->>K8s: Watch LLMBatchGateway, owned kinds<br/>HTTPS/WSS, SA token
+    opt secretRef in another namespace
+        Op->>K8s: List ReferenceGrants, get source Secret
+        Op->>K8s: SSA lbg-credentials (owner ref, copied-from annotation)
+    end
+    Op->>Charts: Render batch-gateway + llm-d-async (in-process)
+    Charts-->>Op: unstructured objects
+    Op->>K8s: SSA Deployments, StatefulSet, Services, ConfigMaps,<br/>SAs, Roles, NetworkPolicy, HTTPRoute, Certificate, monitors
+    Op->>K8s: List/delete orphans (13 GVKs), list workloads
+    Op->>K8s: Patch status (Ready, *Available conditions)
+
+    Note over Client,IGW: Flow 2: Batch request path (operands)
+    Client->>GW: POST /v1/batches, /v1/files<br/>HTTPS 443, Gateway auth (e.g. MaaS)
+    GW->>API: Forward 8000/TCP<br/>X-Gateway-Token + X-MaaS-Username
+    API->>Back: Job state (PostgreSQL), files (S3/GCS/PVC)<br/>Secret credentials
+    Proc->>Back: Pull jobs, enqueue requests (Redis sorted set or SQL)
+    Async->>Back: Drain request queues
+    Async->>IGW: Dispatch inference<br/>HTTP(S), optional inference-api-key
+    IGW-->>Async: Inference results
+    Async->>Back: Publish results
+    Proc->>Back: Collect results, write output files
+    API-->>GW: Batch status / file content
+    GW-->>Client: JSON response
+
+    Note over Prom,Op: Flow 3: Operator metrics scraping
+    Prom->>Op: GET /metrics 8443/TCP HTTPS<br/>Bearer token (service-ca TLS)
+    Op->>K8s: TokenReview + SubjectAccessReview
+    K8s-->>Op: Allowed
+    Op-->>Prom: Metrics

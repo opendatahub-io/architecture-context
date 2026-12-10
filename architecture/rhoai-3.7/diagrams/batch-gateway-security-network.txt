@@ -1,0 +1,166 @@
+batch-gateway — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/batch-gateway.md (commit b9e4496, branch rhoai-3.7)
+Deployed on RHOAI by batch-gateway-operator via LLMBatchGateway CR (batch.llm-d.ai/v1alpha1)
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Client — OpenAI-compatible Batch/Files API]                                │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS 1.2+                                               │
+│         │ Auth: Kubernetes Bearer token                                      │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Gateway API + Red Hat Connectivity Link)                           │
+│                                                                              │
+│  [OpenShift Gateway: openshift-ai-inference]                                 │
+│  - HTTPRoute: batch-route (PathPrefix /v1/batches, /v1/files)                │
+│  - TLS: terminated at Gateway (SIMPLE)                                       │
+│  - AuthPolicy (Authorino): TokenReview → kube-apiserver 6443/TCP HTTPS       │
+│      authentication ONLY (no model authorization here)                       │
+│  - RateLimitPolicy (Limitador): 429 on limit                                 │
+│  - Injects headers: X-Gateway-Token (shared secret), X-MaaS-Username         │
+│         │                                                                    │
+│         │ Port: 8000/TCP                                                     │
+│         │ Protocol: HTTP, or HTTPS when apiserver TLS enabled                │
+│         │ Encryption: optional TLS 1.2+ (Istio DestinationRule re-encrypt;   │
+│         │             RHOAI guide example uses insecureSkipVerify: true)     │
+│         │ Auth: X-Gateway-Token + X-MaaS-Username                            │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  BATCH-GATEWAY NAMESPACE (Trusted; NetworkPolicy OFF by default)             │
+│                                                                              │
+│  [batch-gateway-apiserver]  Deployment, stateless, horizontally scalable     │
+│  - Service <release>-apiserver ClusterIP                                     │
+│      8000/TCP API (HTTP/HTTPS)   8081/TCP observability (HTTP, no auth)      │
+│  - Middleware: Recovery → Request → SecurityHeaders → ProxyToken →           │
+│                RequireTenant                                                 │
+│  - ProxyToken: constant-time compare vs apiserver-proxy-token, header        │
+│    stripped; 401 if missing/mismatch. Tenant = last X-MaaS-Username value    │
+│  - allowAnonymousTenant=true disables both checks (dev only)                 │
+│  - TLS: crypto/tls, min TLS 1.2 (1.3 configurable), secure ciphers only      │
+│  - Image: quay.io/rhoai/odh-llm-d-batch-gateway-apiserver-rhel10, USER 1001  │
+│  - No Kubernetes API access                                                  │
+│                                                                              │
+│  [batch-gateway-processor]  StatefulSet (pod name = processor_id)            │
+│  - Headless Service; pods expose 9090/TCP observability (HTTP, no auth)      │
+│  - emptyDir work_dir /var/lib/batch-gateway/processor (10Gi)                 │
+│  - Image: quay.io/rhoai/odh-llm-d-batch-gateway-processor-rhel10             │
+│  - No Kubernetes API access                                                  │
+│                                                                              │
+│  [batch-gateway-gc]  Deployment, single replica                              │
+│  - No Service; 9091/TCP observability (HTTP, no auth; PodMonitor)            │
+│  - ServiceAccount: <release>-gc (namespaced Role, see RBAC)                  │
+│  - Image: quay.io/rhoai/odh-llm-d-batch-gateway-gc-rhel10                    │
+│                                                                              │
+│  Observability 8081/9090/9091: plain HTTP, unauthenticated; pprof opt-in     │
+│         │                                                                    │
+├─────────┼────────────────────────────────────────────────────────────────────┤
+│  INFERENCE PATH                                                              │
+│         │                                                                    │
+│   (A) ASYNC dispatch — RHOAI default                                         │
+│   processor ──► Async queue                                                  │
+│         │ Port: 6379/TCP (Redis/Valkey RESP) or 5432/TCP (SQL transport)     │
+│         │ Encryption: per URL (rediss:// / sslmode)                          │
+│         │ Auth: password in URL                                              │
+│         ▼                                                                    │
+│  [async-processor]  llm-d-async, operator-deployed, not built from this repo │
+│  - Prometheus-metrics-driven dispatch gates                                  │
+│         │                                                                    │
+│         │ Port: 80/443 TCP                                                   │
+│         │ Protocol: HTTP/HTTPS                                               │
+│         │ Encryption: per Gateway config                                     │
+│         │ Auth: forwarded user Bearer token (persisted with job)             │
+│         ▼                                                                    │
+│  [batch-internal-gateway]  ClusterIP only                                    │
+│  - HTTPRoute: batch-llm-route  /{ns}/{isvc}/v1/* → InferencePool             │
+│  - AuthPolicy: SubjectAccessReview get llminferenceservices/<name>           │
+│      per request → per-line 403 in output file if denied                     │
+│  - No token rate limit                                                       │
+│         │                                                                    │
+│         │ Port: 8000/TCP  Protocol: HTTPS  Encryption: TLS (KServe cert)     │
+│         │ Header: x-llm-d-inference-objective (sheddable batch band)         │
+│         │ Optional: x-gateway-inference-fairness-id (tenant)                 │
+│         ▼                                                                    │
+│  [EPP / InferencePool / vLLM (LLMInferenceService)]                          │
+│                                                                              │
+│   (B) SYNC dispatch — Helm chart default                                     │
+│   processor ──► llm-d inference gateway URL                                  │
+│         Port: from URL   Protocol: HTTP/HTTPS                                │
+│         Encryption: TLS 1.2+ when HTTPS; optional custom CA / mTLS client    │
+│                     cert; tls_insecure_skip_verify available (warns)         │
+│         Auth: forwarded Authorization; optional inference-api-key Bearer     │
+│         Concurrency: global 100 / per-endpoint 10, AIMD backoff on 429/5xx   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  DATA SERVICES / EGRESS                                                      │
+│                                                                              │
+│  [PostgreSQL]           5432/TCP  PostgreSQL wire                            │
+│    Encryption: per sslmode in URL (documented examples: disable)             │
+│    Auth: password in postgresql-url                                          │
+│    Used by: apiserver, processor, gc (metadata, queue, events, checkpoints)  │
+│                                                                              │
+│  [Redis / Valkey]       6379/TCP  RESP   (async redis-sortedset only)        │
+│    Encryption: rediss:// only   Auth: optional password in redis-url         │
+│                                                                              │
+│  [S3-compatible / GCS]  443/TCP   HTTPS  TLS 1.2+ (system CAs)               │
+│    Auth: access key + s3-secret-access-key / GCP ADC / Workload Identity     │
+│    Alt: shared RWX PVC (filesystem)                                          │
+│    Used by: apiserver (upload/download), processor (in/out), gc (delete)     │
+│                                                                              │
+│  [Kubernetes API]       6443/TCP  HTTPS  TLS 1.2+   (gc only)                │
+│    Auth: ServiceAccount token; watch pods/statefulsets in own namespace      │
+│                                                                              │
+│  [OpenTelemetry Collector] 4317/TCP OTLP/gRPC  plaintext (insecure: true)    │
+│                                                                              │
+│  [Prometheus] scrapes 8081 / 9090 / 9091 HTTP, no auth                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- No ClusterRoles.
+- Role: <release>-gc-pod-watcher (namespaced, release namespace)
+  - API Group "" — Resources: pods          — Verbs: get, list, watch
+  - API Group apps — Resources: statefulsets — Verbs: get, list, watch
+- RoleBinding: <release>-gc-pod-watcher → ServiceAccount <release>-gc
+  (created only when gc.config.reconciler.enabled=true, the default)
+- apiserver and processor: no Kubernetes RBAC.
+
+Authentication & Authorization:
+- batch-route (external Gateway): Kuadrant AuthPolicy, TokenReview — authN only;
+  RateLimitPolicy; injects X-Gateway-Token + X-MaaS-Username.
+- apiserver /v1/*: shared proxy token (constant-time) + tenant header; 401 otherwise.
+- Per-object access: tenant_id match; cross-tenant access returns 404.
+- batch-llm-route (internal Gateway): forwarded user Bearer token,
+  SubjectAccessReview get llminferenceservices/<name>; per-request 403.
+- Observability ports 8081/9090/9091: unauthenticated (optional NetworkPolicy).
+- Kubernetes API (gc): ServiceAccount token, namespaced Role.
+
+Service Mesh / Gateway Configuration:
+- Istio DestinationRule re-encrypts Gateway → apiserver when apiserver TLS is on
+  (RHOAI guide example: self-signed issuer + insecureSkipVerify: true).
+- InferenceObjective places batch traffic in a sheddable, lower-priority EPP band.
+- Optional Helm NetworkPolicy for apiserver API/observability ports (disabled
+  by default); none for processor/gc.
+
+Secrets:
+- batch-gateway-secrets (Opaque), mounted /etc/.secrets, manual, no rotation
+  - postgresql-url, redis-url, s3-secret-access-key, inference-api-key,
+    apiserver-proxy-token (read once at startup)
+- <release>-apiserver-tls (kubernetes.io/tls), mounted /etc/tls; cert-manager
+  optional; renewed by cert-manager but loaded once at startup (restart needed)
+- Processor inference CA / client cert files (user-mounted), manual
+- Sensitive data at rest: user Bearer tokens persisted as pth:-prefixed job
+  tags in PostgreSQL (replayed during processing).
+
+Multi-Tenancy Risks:
+- Single shared proxy token: any in-cluster client that can reach 8000/TCP and
+  knows the token can assert any tenant (NetworkPolicy off by default).
+- Shared PostgreSQL / bucket / queue; isolation is application-enforced
+  (tenant_id filter, SHA-256 tenant storage prefix t-<hash>).
+- No per-tenant job concurrency quota in the processor.
+
+FIPS:
+- RHOAI images: UBI 10 ubi-minimal:10.2, CGO_ENABLED=1,
+  GOEXPERIMENT=strictfipsruntime, dynamic OpenSSL; hermetic Konflux build.
+- Upstream images (CGO_ENABLED=0, distroless) are not FIPS-capable.

@@ -1,0 +1,35 @@
+sequenceDiagram
+    participant User as User / TrainJob spec
+    participant TH as training_hub launcher<br/>(thub sft / sft())
+    participant HF as HuggingFace Hub or PVC<br/>443/TCP HTTPS
+    participant TR as torchrun workers<br/>(InstructLab / Mini-Trainer)
+    participant Peer as Peer training pods<br/>MASTER_ADDR:MASTER_PORT
+    participant Track as MLflow / W&B<br/>user-defined / 443/TCP
+    participant S3 as S3-compatible storage<br/>443/TCP HTTPS
+    participant Verl as verl main_ppo subprocess<br/>(Ray + vLLM)
+    participant LLM as OpenAI-compatible endpoint<br/>api_base, user-defined port
+
+    Note over User,S3: Flow 1 - Multi-node SFT/OSFT in a Kubeflow TrainJob
+    User->>TH: Start training (PET_* env injected by Kubeflow Trainer)
+    TH->>HF: Download model / dataset<br/>HTTPS TLS, optional HF token (or local FS)
+    HF-->>TH: Weights / data
+    TH->>S3: Write-probe at train() entry<br/>AWS credentials
+    TH->>TR: Spawn process<br/>env: PET_*, TRAINING_HUB_CALLBACKS_PATH,<br/>TRAINING_HUB_CHECKPOINT_UPLOAD_URI
+    TR->>Peer: c10d rendezvous + NCCL collectives<br/>plaintext, no auth
+    Peer-->>TR: Gradients / collectives
+    TR->>Track: Metrics (rank 0)<br/>HTTP(S), MLflow env / WANDB_API_KEY
+    TH->>S3: Mirror checkpoints (rank 0, 4 threads x 3 attempts)<br/>HTTPS TLS (endpoint-dependent), AWS creds
+    Note right of S3: .upload_complete marker gates restore
+    Note over TR: SIGTERM (preemption) → JIT checkpoint
+
+    Note over User,Verl: Flow 2 - GRPO via verl backend
+    User->>TH: lora_grpo(backend="verl")
+    TH->>Verl: python -m verl.trainer.main_ppo<br/>inherits full os.environ
+    Verl->>Verl: Ray workers / vLLM rollouts<br/>ephemeral local ports, no encryption
+    Verl->>Track: Metrics<br/>HTTP(S), env credentials
+
+    Note over User,LLM: Flow 3 - GEPA prompt optimization
+    User->>TH: gepa(api_base=...)
+    TH->>LLM: Task / reflection LM calls (litellm)<br/>HTTP/HTTPS, OPENAI_API_KEY ("dummy" if absent)
+    LLM-->>TH: Completions
+    TH->>Track: gepa(backend="mlflow") logging<br/>HTTP(S), MLflow env

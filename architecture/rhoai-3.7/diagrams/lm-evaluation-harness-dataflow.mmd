@@ -1,0 +1,49 @@
+sequenceDiagram
+    autonumber
+    box EvalHub Job pod - Flow 1 adapter path
+    participant Init as eval-runtime-init<br/>(init container)
+    participant Adapter as main.py adapter<br/>(lmes-job image)
+    participant Sidecar as eval-runtime-sidecar<br/>localhost:8080/TCP HTTP
+    end
+    participant Meta as /meta/job.json<br/>(ConfigMap mount)
+    participant Model as Model endpoint<br/>/v1/completions (per URL)
+    participant HF as Hugging Face Hub<br/>443/TCP HTTPS
+    participant EvalHub as eval-hub API<br/>8443/TCP HTTPS TLS1.2+
+    participant MLflow as MLflow<br/>HTTPS
+    participant OCI as OCI Registry<br/>443/TCP HTTPS
+
+    Init->>HF: Stage tokenizer + datasets to /test_data<br/>HTTPS/443 TLS, HF token / repo / AWS creds
+    Adapter->>Meta: Read job spec (path confined under /meta)
+    Note over Adapter: Seed HF offline env vars before importing lm_eval<br/>if /test_data bundle detected
+    Adapter->>Model: POST /v1/completions (local-completions)<br/>HTTP/HTTPS, TLS when https<br/>Auth: Bearer OPENAI_API_KEY
+    Model-->>Adapter: Completions / logprobs
+    opt Online mode only
+        Adapter->>HF: Fetch tokenizer / datasets<br/>HTTPS/443 TLS, HF_TOKEN if gated
+    end
+    Adapter->>Sidecar: callbacks.report_status<br/>HTTP loopback (no TLS)
+    Sidecar->>EvalHub: POST /api/v1/evaluations/jobs/{id}/events<br/>HTTPS/8443 TLS (service-ca)<br/>Sidecar-injected SA token
+    Adapter->>MLflow: callbacks.mlflow.save (via SDK/sidecar)<br/>HTTPS TLS, injected token
+    MLflow-->>Adapter: MLflow run ID
+    opt exports.oci configured
+        Adapter->>OCI: callbacks.create_oci_artifact<br/>HTTPS/443 TLS (unless oci_insecure)<br/>Registry creds
+    end
+    Adapter->>Sidecar: callbacks.report_results
+    Sidecar->>EvalHub: POST job events (results)<br/>HTTPS/8443, SA token
+
+    participant Op as trustyai-service-operator
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant CLI as lm_eval CLI<br/>(lmes-job image + ta-lmes-driver)
+    participant S3 as S3-compatible storage<br/>443/TCP HTTPS
+
+    Note over Op,S3: Flow 2: TrustyAI LMEvalJob (CLI path)
+    Op->>K8s: Create Job pod (lmes-pod-image + ta-lmes-driver)<br/>HTTPS/6443 TLS, Operator SA token
+    opt Asset staging
+        CLI->>S3: scripts/s3_downloader.py → hf_home<br/>HTTPS/443 TLS w/ AWS_CA_BUNDLE, AWS keys
+    end
+    CLI->>Model: Benchmark requests (OpenAI-compatible)<br/>or local HF/vLLM model in-pod<br/>HTTP/HTTPS, Bearer token
+    opt allowOnline=true
+        CLI->>HF: Datasets / tokenizers / metrics<br/>HTTPS/443 TLS, HF_TOKEN
+    end
+    opt OCI export
+        CLI->>OCI: scripts/oci.py skopeo push of output/<br/>HTTPS/443 (TLS verify disabled if OCI_VERIFY_SSL set)<br/>OCI username/password or authfile
+    end

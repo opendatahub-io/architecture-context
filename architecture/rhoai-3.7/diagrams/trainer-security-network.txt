@@ -1,0 +1,164 @@
+trainer (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/trainer.md
+Images: quay.io/rhoai/odh-trainer-rhel10:rhoai-3.7 (operand)
+        quay.io/rhoai/odh-trainer-operator-rhel10:rhoai-3.7 (module operator)
+
+NOTE: No Routes, Ingresses, Gateways or HTTPRoutes. Every surface is cluster-internal.
+      No service mesh: TLS is terminated by each Go binary using the OpenShift
+      APIServer TLS security profile (Intermediate fallback, TLS 1.2 minimum).
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  USERS / PLATFORM (Authenticated cluster clients)                            │
+│                                                                              │
+│  [User / SDK / Dashboard]              [rhods-operator]                      │
+│   RBAC: training-edit/admin/view        Creates Trainer default-trainer +    │
+│         │                               odh-trainer-config ConfigMap         │
+│         │ Port: 6443/TCP                      │ Port: 6443/TCP               │
+│         │ Protocol: HTTPS                     │ Protocol: HTTPS              │
+│         │ Encryption: TLS 1.2+                │ Encryption: TLS 1.2+         │
+│         │ Auth: User token + RBAC             │ Auth: SA token               │
+│         ▼                                     ▼                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  KUBERNETES CONTROL PLANE                                                    │
+│                                                                              │
+│  [Kubernetes API Server] 6443/TCP HTTPS                                      │
+│         │                                                                    │
+│         │ AdmissionReview (TrainJob, TrainingRuntime,                        │
+│         │   ClusterTrainingRuntime, OptimizationJob)                         │
+│         │ Port: Service 443/TCP → 9443/TCP                                   │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (self-managed CA, caBundle injected)               │
+│         │ Auth: API server admission                                         │
+│         │ failurePolicy: Fail (operand down = TrainJob/runtime writes        │
+│         │   blocked cluster-wide, including operator SSA of runtimes)        │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  APPLICATIONS NAMESPACE (redhat-ods-applications)                            │
+│                                                                              │
+│  [kubeflow-trainer-controller-manager]  (operand, leader election on)        │
+│  - ServiceAccount: kubeflow-trainer-controller-manager                       │
+│  - 8081/TCP HTTP   /healthz /readyz /status-server-*  (no auth, probes)      │
+│  - 8443/TCP HTTPS  /metrics  Bearer + TokenReview/SAR                        │
+│  - 9443/TCP HTTPS  admission webhooks (Svc 443)                              │
+│  - 10443/TCP HTTPS TrainJob status server (TrainJobStatus gate, OFF)         │
+│  - Cert: kubeflow-trainer-webhook-cert (cert-controller, self-signed,        │
+│          auto-rotated) serves 9443 and 10443                                 │
+│  - Egress to API: 6443/TCP HTTPS TLS 1.2+, SA token                          │
+│         │                                   ▲                                │
+│         │ Progression polling               │ Runtime status push (gated)    │
+│         │ Port: 28080/TCP (default,         │ Port: 10443/TCP                │
+│         │   annotation-overridable)         │ Protocol: HTTPS                │
+│         │ Protocol: HTTP                    │ Encryption: TLS (cluster       │
+│         │ Encryption: NONE (plaintext)      │   profile)                     │
+│         │ Auth: NONE                        │ Auth: projected SA JWT, OIDC-  │
+│         │ Target: pod IPs                   │   verified, TrainJob audience, │
+│         │                                   │   namespace claim, 64 kB limit │
+│         ▼                                   │                                │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  USER NAMESPACES (Tenant boundary = namespace)                               │
+│                                                                              │
+│  [Training pods] (JobSet → Jobs → Pods)                                      │
+│  - Per-TrainJob ingress NetworkPolicy: same-JobSet pods only, plus           │
+│    controller pods → metrics port when progression tracking is on            │
+│  - Egress: unrestricted                                                      │
+│  - Per-job Secrets: MPI SSH keys / Flux certs (created by operand)           │
+│                                                                              │
+│  [Katib suggestion Deployment + Service] (per OptimizationJob, alpha, OFF)   │
+│         ▲                                                                    │
+│         │ From operand: GetSuggestions                                       │
+│         │ Port: SearchAlgorithmServicePort/TCP                               │
+│         │ Protocol: gRPC                                                     │
+│         │ Encryption: NONE (insecure.NewCredentials)                         │
+│         │ Auth: NONE                                                         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE (trainer-operator-system, prefix trainer-operator-)      │
+│                                                                              │
+│  [trainer-operator-controller-manager]  (1 replica, NO leader election)      │
+│  - ServiceAccount: trainer-operator-controller-manager                       │
+│  - 8081/TCP HTTP   probes (no auth)                                          │
+│  - 8443/TCP HTTPS  /metrics, service-ca cert trainer-operator-metrics-tls,   │
+│                    Bearer + TokenReview/SAR (--metrics-secure=true default)  │
+│  - Cache scoped to APPLICATIONS_NAMESPACE; label filter                      │
+│    platform.opendatahub.io/part-of=trainer                                   │
+│  - Egress to API: 6443/TCP HTTPS TLS 1.2+, SA token                          │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  MONITORING (openshift-monitoring, openshift-user-workload-monitoring,       │
+│              redhat-ods-monitoring)                                          │
+│                                                                              │
+│  [Prometheus]                                                                │
+│   → operand  8443/TCP HTTPS, CA = webhook-cert ca.crt, Bearer SA token       │
+│   → operator 8443/TCP HTTPS, service-ca, Bearer SA token                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Services (all ClusterIP, Internal):
+- kubeflow-trainer-controller-manager  8443/TCP → 8443   HTTPS  Bearer + TokenReview/SAR
+- kubeflow-trainer-controller-manager  443/TCP  → 9443   HTTPS  API server admission
+- kubeflow-trainer-controller-manager  10443/TCP → 10443 HTTPS  Projected SA JWT
+- trainer-operator-controller-manager-metrics-service 8443/TCP HTTPS (service-ca) Bearer + TokenReview/SAR
+
+NetworkPolicies:
+- kubeflow-trainer-controller-manager (ingress):
+    9443 from any source; 10443 from pods labeled training.kubeflow.org/job-name
+    in any namespace; 8443 from openshift-monitoring
+- kubeflow-trainer-controller-manager-egress: allow all egress
+- trainer-operator-allow-metrics-traffic: 8443 from same namespace,
+    openshift-monitoring, openshift-user-workload-monitoring, redhat-ods-monitoring
+- <trainjob-name> (per TrainJob, created by operand): ingress from same JobSet pods;
+    controller pods → metrics port when progression tracking is enabled
+
+RBAC Summary:
+- ClusterRole: kubeflow-trainer-controller-manager (operand)
+  - core: configmaps, secrets → create, get, list, patch, update, watch  (CLUSTER-WIDE;
+          main privilege concentration, used by MPI/Flux plugins)
+  - core: services → full CRUD; pods → get, list (RHAI patch)
+  - networking.k8s.io: networkpolicies → create, get, list, patch, update, watch (RHAI)
+  - apps / jobset.x-k8s.io / scheduling.*: deployments, jobsets, podgroups → full CRUD
+  - admissionregistration.k8s.io: webhook configurations → get, list, update, watch (CA inject)
+  - trainer.kubeflow.org: trainjobs, runtimes, optimizationjobs (+status/finalizers)
+  - authentication/authorization: tokenreviews, subjectaccessreviews → create
+- ClusterRole: trainer-tls-profile → config.openshift.io apiservers (cluster) get, list, watch
+- ClusterRole: trainer-operator-manager-role (module operator)
+  - core: configmaps, secrets, services → full CRUD; namespaces → create/get/list/patch/update/watch
+  - core: serviceaccounts → get/update/patch/delete limited by resourceNames
+  - rbac.authorization.k8s.io: (cluster)roles/(cluster)rolebindings → mutate limited by resourceNames
+  - apiextensions.k8s.io: customresourcedefinitions → create, get, list, patch, update, watch
+  - admissionregistration.k8s.io: webhook configurations → full CRUD
+  - components.platform.opendatahub.io: trainers (+status, finalizers)
+  - trainer.kubeflow.org, jobset.x-k8s.io, scheduling.*: full CRUD (superset of operand)
+  - monitoring.coreos.com, networking.k8s.io, image.openshift.io: write
+  - config.openshift.io apiservers/clusterversions; operator.openshift.io jobsetoperators;
+    operators.coreos.com operatorconditions; olm.operatorframework.io clusterextensions: read
+- End-user ClusterRoles: training-admin, training-edit, training-view (only view is
+  aggregated; edit/admin need explicit bindings)
+- Role: kubeflow-trainer-public (read ConfigMap kubeflow-trainer-public) bound to
+  Group system:authenticated
+
+Service Mesh Configuration:
+- None. No PeerAuthentication / AuthorizationPolicy. Transport security is
+  per-binary TLS driven by the OpenShift APIServer TLS profile; both binaries
+  restart on profile change. The operator writes the profile into the operand
+  Configuration.tls and rolls it via a config-hash annotation.
+
+Secrets:
+- kubeflow-trainer-webhook-cert (Opaque, TLS keypair + CA) - webhook 9443 and status
+  server 10443 serving cert; CA for ServiceMonitor; open-policy-agent/cert-controller;
+  auto-rotated
+- trainer-operator-metrics-tls (kubernetes.io/tls) - operator metrics cert; OpenShift
+  service-ca; auto-rotated
+- Per-TrainJob MPI SSH / Flux secrets (Opaque) - inter-node SSH keys, Flux curve certs;
+  created by operand plugins; lifetime of the TrainJob, not rotated
+
+Known Risks:
+- Plaintext HTTP progression polling of pod IPs (28080), protected only by NetworkPolicy
+- Plaintext gRPC to Katib suggestion service (OptimizationJob, gated off by default)
+- Operand ClusterRole has cluster-wide create/patch on Secrets and ConfigMaps
+- All admission webhooks failurePolicy Fail
+- Module operator: single replica, no leader election
+- InsecureSkipVerify used only for the local status-server liveness TLS dial
+- Fallback operand image in params.env is stale (odh-trainer-rhel9:rhoai-3.6) if
+  RELATED_IMAGE_ODH_TRAINER_IMAGE is missing
+
+FIPS:
+- Both images: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, dynamic linking,
+  OpenSSL from ubi10/ubi-minimal:10.2
+- Hermetic Konflux builds (gomod prefetch), 4 architectures

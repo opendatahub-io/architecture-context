@@ -1,0 +1,79 @@
+graph TB
+    subgraph External["EXTERNAL (Untrusted)"]
+        Client["Client<br/>Kubernetes Bearer token"]
+    end
+
+    subgraph Ingress["INGRESS (Gateway API + RHCL)"]
+        ExtGW["OpenShift Gateway openshift-ai-inference<br/>HTTPRoute batch-route<br/>443/TCP HTTPS, TLS at Gateway<br/>AuthPolicy: TokenReview (authN only)<br/>RateLimitPolicy<br/>Injects X-Gateway-Token + X-MaaS-Username"]
+    end
+
+    subgraph BGNS["BATCH-GATEWAY NAMESPACE (no default NetworkPolicy)"]
+        direction TB
+        API["batch-gateway-apiserver<br/>Svc ClusterIP 8000/TCP HTTP or HTTPS<br/>optional TLS 1.2+ (cert-manager)<br/>Auth: shared proxy token + tenant header<br/>8081/TCP obs HTTP, unauthenticated"]
+        Proc["batch-gateway-processor (StatefulSet)<br/>Headless Svc<br/>9090/TCP obs HTTP, unauthenticated<br/>No Kubernetes API access"]
+        GC["batch-gateway-gc<br/>SA: release-gc<br/>Role: pods, statefulsets get/list/watch<br/>9091/TCP obs HTTP, unauthenticated"]
+        Secret["Secret batch-gateway-secrets<br/>postgresql-url, redis-url,<br/>s3-secret-access-key, inference-api-key,<br/>apiserver-proxy-token"]
+    end
+
+    subgraph InternalInf["INTERNAL INFERENCE (ClusterIP only)"]
+        AsyncProc["async-processor<br/>llm-d-async, operator-deployed"]
+        IntGW["batch-internal-gateway<br/>HTTPRoute batch-llm-route<br/>80/443 HTTP/HTTPS<br/>AuthPolicy: SubjectAccessReview<br/>get llminferenceservices"]
+        EPP["EPP / InferencePool / vLLM<br/>8000/TCP HTTPS<br/>KServe serving cert"]
+    end
+
+    subgraph Platform["PLATFORM SERVICES"]
+        KAPI["kube-apiserver<br/>6443/TCP HTTPS TLS 1.2+"]
+        Prom["Prometheus<br/>ServiceMonitor / PodMonitor"]
+        OTel["OTel Collector<br/>4317/TCP gRPC<br/>plaintext by default"]
+    end
+
+    subgraph Data["DATA SERVICES (credentials in URL)"]
+        PG[("PostgreSQL 5432/TCP<br/>TLS per sslmode<br/>examples: disable")]
+        Redis[("Redis/Valkey 6379/TCP<br/>TLS only with rediss://")]
+        S3[("S3 / GCS 443/TCP HTTPS<br/>TLS 1.2+<br/>access keys / ADC")]
+    end
+
+    Client -->|"HTTPS/443<br/>TLS 1.2+<br/>Bearer token"| ExtGW
+    ExtGW -->|"TokenReview<br/>HTTPS/6443"| KAPI
+    ExtGW -->|"HTTP or HTTPS/8000<br/>re-encrypt via DestinationRule if TLS on<br/>(guide uses insecureSkipVerify)<br/>X-Gateway-Token + X-MaaS-Username"| API
+
+    API -->|"PostgreSQL/5432<br/>per sslmode"| PG
+    API -->|"HTTPS/443<br/>S3 keys / ADC"| S3
+    Proc -->|"PostgreSQL/5432"| PG
+    Proc -->|"HTTPS/443"| S3
+    Proc -->|"RESP/6379 or SQL/5432<br/>async enqueue"| Redis
+    Proc -.->|"sync mode: HTTP/HTTPS from URL<br/>TLS 1.2+, optional mTLS / custom CA<br/>tls_insecure_skip_verify available<br/>forwarded Bearer + optional API key"| EPP
+    Redis --> AsyncProc
+    AsyncProc -->|"HTTP/HTTPS 80/443<br/>forwarded user Bearer"| IntGW
+    IntGW -->|"HTTPS/8000<br/>batch InferenceObjective"| EPP
+    IntGW -->|"SubjectAccessReview"| KAPI
+
+    GC -->|"HTTPS/6443<br/>SA token"| KAPI
+    GC -->|"PostgreSQL/5432"| PG
+    GC -->|"HTTPS/443"| S3
+
+    Prom -.->|"HTTP 8081 / 9090 / 9091<br/>no auth"| API
+    Prom -.-> Proc
+    Prom -.-> GC
+    API -.->|"OTLP gRPC/4317<br/>insecure"| OTel
+    Proc -.-> OTel
+
+    Secret -.->|"/etc/.secrets"| API
+    Secret -.-> Proc
+    Secret -.-> GC
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef component fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef internal fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef platform fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+    classDef data fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef secret fill:#f8cecc,stroke:#b85450,stroke-width:2px
+
+    class Client external
+    class ExtGW ingress
+    class API,Proc,GC component
+    class AsyncProc,IntGW,EPP internal
+    class KAPI,Prom,OTel platform
+    class PG,Redis,S3 data
+    class Secret secret

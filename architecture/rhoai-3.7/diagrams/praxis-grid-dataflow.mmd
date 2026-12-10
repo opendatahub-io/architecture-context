@@ -1,0 +1,53 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant Admin as Grid admin
+    participant K8s as Kubernetes API<br/>443/TCP HTTPS TLS1.2+
+    participant Op as grid-operator<br/>9091/TCP mTLS, 7946/UDP
+    participant Prov as Provider endpoints<br/>metrics, health, /v1/models
+    participant Sync as grid-overlay-sync<br/>sidecar
+    participant PAI as Praxis AI gateway<br/>consumer
+    participant PeerOp as Peer grid-operator<br/>site B
+    participant PGW as Provider gateway<br/>8080/TCP mTLS
+    participant Backend as Inference backend<br/>llm-d / vLLM
+    participant Ext as External API<br/>443/TCP HTTPS
+    participant Enr as grid-enrollment<br/>8443/TCP HTTPS
+    participant DB as PostgreSQL<br/>5432/TCP TLS
+
+    Note over K8s,Sync: Flow 1 - Routing overlay publication (control plane)
+    Op->>K8s: Watch GridNetwork, GridSite, InferenceProvider, AgentToolProvider<br/>SA token
+    Op->>Prov: Probe health, /v1/models, Prometheus/EPP metrics<br/>SA TokenRequest token / bearer / client cert
+    Prov-->>Op: Health, models, queue depth, KV-cache pressure
+    Op->>K8s: Apply grid-overlay-NET-GW / grid-serving-NET-GW ConfigMaps<br/>SA token
+    Sync->>K8s: Watch overlay ConfigMap<br/>SA token
+    K8s-->>Sync: routing-overlay.json
+    Sync->>Sync: Validate size 1 MiB, schema, scope, RFC 8785 SHA-256
+    Sync->>PAI: Atomic write /run/praxis-routing/routing-overlay.json<br/>shared volume
+
+    Note over Op,PeerOp: Flow 2 - Cross-site membership and signals
+    Op->>PeerOp: SWIM gossip 7946/UDP<br/>AES-256-GCM shared key + ECDSA P-256 signatures
+    PeerOp-->>Op: Membership + CRDT state
+    Op->>PeerOp: GET /v1/site/signals, /v1/site/providers 9091/TCP<br/>mTLS site cert, pin or SPIFFE
+    PeerOp-->>Op: Scoped signal rollup and provider catalog
+    PAI->>Op: GET /v1/site/signals 9091/TCP<br/>mTLS local site leaf
+
+    Note over PAI,Ext: Flow 3 - Inference request (operator not involved)
+    Client->>PAI: POST inference 8080/TCP or Route 443<br/>TLS, API key / client cert
+    PAI->>PGW: Forward to selected site 8080/TCP<br/>mTLS SNI site.grid.internal, grid SVID
+    PGW->>Backend: Final-hop call<br/>TLS backend CA, injected bearer from Secret
+    Backend-->>PGW: Inference response
+    PGW-->>PAI: Response
+    PAI->>Ext: Alternative 3b - direct external API 443/TCP<br/>TLS system CAs, bearer from /run/secrets/grid-credentials
+    Ext-->>PAI: Response
+    PAI-->>Client: Response
+
+    Note over Op,DB: Flow 4 - Site enrollment and certificate rotation
+    Admin->>Enr: POST /v1alpha1/enrollmenttokens<br/>Admin bearer, token table or TokenReview + SAR
+    Enr->>DB: Store token digest<br/>TLS verify-full, password
+    Enr-->>Admin: One-time site token
+    Op->>Enr: POST /v1alpha1/enrollments<br/>TLS pinned CA, site token + CSR PoP
+    Enr->>DB: Record enrollment
+    Enr-->>Op: Signed site leaf (SPIFFE ID)
+    Op->>K8s: Write grid-site-identity, patch grid-gateway annotation
+    Op->>Enr: POST /v1alpha1/rotations at 1/3 remaining lifetime<br/>mTLS current site leaf
+    Enr-->>Op: Renewed leaf

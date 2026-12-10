@@ -1,0 +1,36 @@
+sequenceDiagram
+    autonumber
+    participant Client as Client
+    participant Envoy as MaaS Gateway (Envoy)<br/>openshift-ingress 443/TCP HTTPS
+    participant Authorino as Kuadrant/Authorino<br/>WASM plugin
+    participant IPP as IPP ext_proc<br/>9004/TCP gRPC (optional TLS)
+    participant Google as Google OAuth2<br/>oauth2.googleapis.com 443/TCP
+    participant Provider as External Provider<br/>443/TCP HTTPS
+    participant K8s as Kubernetes API<br/>6443/TCP HTTPS
+    participant Ctrl as IPP Controllers
+
+    Note over Client,Provider: Flow 1 - Client inference request to an external provider
+    Client->>Envoy: POST /{ns}/{model}/... (OpenAI format)<br/>TLS, MaaS token / API key
+    Envoy->>Authorino: Authenticate / authorize
+    Authorino-->>Envoy: Allowed
+    Envoy->>IPP: ext_proc Process (headers + body)<br/>gRPC, no auth
+    Note over IPP: headers-guard strips x-maas-*, authorization, x-api-key<br/>body-field-to-header sets X-Gateway-Model-Name<br/>resolver sets x-ipp-selected-provider (weighted)<br/>api-translation converts body format
+    opt Vertex AI provider (Flow 3)
+        IPP->>Google: Token request<br/>HTTPS 443, service-account JWT
+        Google-->>IPP: Access token (cached)
+    end
+    Note over IPP: apikey-injection adds API key / SigV4 / OAuth2 bearer
+    IPP-->>Envoy: Mutated headers/body, Host rewrite,<br/>dynamic metadata
+    Envoy->>Provider: HTTPRoute to ExternalName Svc to ServiceEntry<br/>HTTPS 443, TLS originated (DestinationRule SIMPLE)<br/>Provider credential
+    Provider-->>Envoy: Response
+    Envoy->>IPP: ext_proc response phase (9004/TCP)
+    IPP-->>Envoy: Translated back to OpenAI format
+    Envoy-->>Client: JSON / SSE response
+
+    Note over K8s,Ctrl: Flow 2 - ExternalProvider / ExternalModel reconciliation
+    Client->>K8s: Create ExternalProvider + Secret + ExternalModel<br/>(User or AGC token)
+    K8s-->>Ctrl: Watch events (ServiceAccount, TLS 1.2+)
+    Ctrl->>K8s: Apply ExternalName Service, ServiceEntry, DestinationRule
+    Ctrl->>K8s: Apply HTTPRoute (parentRef maas-default-gateway)
+    Ctrl->>K8s: Update status (Pending/Ready/Failed)
+    K8s-->>IPP: Informer updates (CRs, labeled Secrets)

@@ -1,0 +1,36 @@
+sequenceDiagram
+    participant Client as Gateway / EPP-selected route
+    participant Sidecar as llm-d-routing-sidecar<br/>8000/TCP HTTPS (TLS 1.2+, default)
+    participant Allow as SSRF Allowlist<br/>(in-memory)
+    participant Prefill as Prefill vLLM Pod<br/>header-specified port, HTTP default
+    participant Decoder as Local vLLM Decoder<br/>localhost:8001 HTTP
+    participant K8s as kube-apiserver<br/>6443/TCP HTTPS
+
+    Note over Client,Decoder: Flow 1 - Disaggregated prefill/decode (nixlv2)
+    Client->>Sidecar: POST /v1/chat/completions<br/>x-prefiller-host-port header<br/>No auth in sidecar (gateway AuthPolicy upstream)
+    Sidecar->>Allow: Check prefill host (if enabled)
+    alt host not in allowlist
+        Allow-->>Sidecar: deny
+        Sidecar-->>Client: HTTP 403
+    else allowed or SSRF disabled
+        Allow-->>Sidecar: allow
+        Sidecar->>Prefill: POST max_tokens=1, stream=false<br/>kv_transfer_params.do_remote_decode=true<br/>x-request-id, HTTP (HTTPS opt-in), no auth
+        Prefill-->>Sidecar: JSON with kv_transfer_params<br/>(engine id, block ids, host, port) - buffered
+        Sidecar->>Decoder: Original request + kv_transfer_params<br/>HTTP (HTTPS opt-in), no auth
+        Decoder->>Prefill: KV cache pull via NIXL/UCX<br/>e.g. 5557/TCP + RDMA/TCP, not configured by sidecar
+        Prefill-->>Decoder: KV blocks
+        Decoder-->>Sidecar: Streamed or unary completion
+        Sidecar-->>Client: Completion response
+    end
+
+    Note over Client,Decoder: Flow 2 - Passthrough (no prefill header or other path)
+    Client->>Sidecar: Any request (e.g. /v1/models, /metrics)<br/>8000/TCP TLS 1.2+
+    Sidecar->>Decoder: Reverse proxy, 8001/TCP HTTP
+    Decoder-->>Sidecar: Response
+    Sidecar-->>Client: Response
+
+    Note over Sidecar,K8s: Flow 3 - SSRF allowlist maintenance (only when enabled)
+    Sidecar->>K8s: LIST/WATCH inferencepools (metadata.name=pool)<br/>TLS 1.2+, ServiceAccount token
+    Sidecar->>K8s: LIST/WATCH pods by pool spec.selector<br/>TLS 1.2+, ServiceAccount token
+    K8s-->>Sidecar: Events (30s resync)
+    Sidecar->>Allow: Rebuild set of pod IPs + pod names

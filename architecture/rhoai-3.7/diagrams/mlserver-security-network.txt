@@ -1,0 +1,154 @@
+MLServer (RHOAI 3.7) - Security Network Diagram
+Source: architecture/rhoai-3.7/MLServer.md
+Images: quay.io/rhoai/odh-mlserver-rhel9, quay.io/rhoai/odh-mlserver-cuda-rhel9 (1.7.1+rhaiv.11)
+Note: MLServer has no controller, no manifests, no RBAC and no Services. KServe and
+      odh-model-controller own the deployment surface. Platform elements are marked [PLATFORM].
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [External Client]                                                           │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS (platform-terminated)                              │
+│         │ Auth: Bearer token (only when InferenceService auth is enabled)    │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS [PLATFORM] (not defined in this repo)                               │
+│                                                                              │
+│  [RHOAI Gateway / KServe Route]                                              │
+│  - Port: 443/TCP                                                             │
+│  - TLS termination: platform                                                 │
+│         │                                                                    │
+│         ├─── auth ENABLED ──────────────┐                                    │
+│         │                               │ Port: platform-defined             │
+│         │                               │ Protocol: HTTPS                    │
+│         │                               │ Encryption: TLS (platform)         │
+│         │                               │ Auth: TokenReview / SAR            │
+│         │                               ▼                                    │
+│         │                     [kube-rbac-proxy sidecar] [PLATFORM]           │
+│         │                               │ Port: 8080/TCP (localhost)         │
+│         │                               │ Protocol: HTTP, plaintext          │
+│         │                               │                                    │
+│         └─── auth DISABLED ──┐          │                                    │
+│                              │ Port: 80/TCP -> 8080/TCP                      │
+│                              │ Service: <isvc>-predictor (ClusterIP)         │
+│                              │ Protocol: HTTP, plaintext                     │
+│                              │ Auth: NONE                                    │
+│                              ▼          ▼                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER INTERNAL - InferenceService namespace (tenant boundary)             │
+│                                                                              │
+│  [Predictor Pod]  (single-tenant: one model per InferenceService)            │
+│  - Namespace: <user-namespace>                                               │
+│  - ServiceAccount: namespace SA chosen by KServe (MLServer uses no K8s API)  │
+│  - Container: kserve-container, UID 1000, restricted securityContext         │
+│  - Image: odh-mlserver-rhel9 | odh-mlserver-cuda-rhel9                       │
+│                                                                              │
+│    Listener              Bind          Proto  TLS  Auth  In template         │
+│    ────────────────────  ────────────  ─────  ───  ────  ──────────────      │
+│    REST (FastAPI)        0.0.0.0:8080  HTTP   No   No*   Yes (port)          │
+│    gRPC (grpc.aio)       0.0.0.0:8081  gRPC   No   No    NO (hidden)         │
+│    Metrics (/metrics)    0.0.0.0:8082  HTTP   No   No    scrape annot.       │
+│    * kube-rbac-proxy in front only when InferenceService auth is enabled     │
+│                                                                              │
+│  REST 8080 routes: /v2/health/{live,ready}, /v2, /v2/runtimes (RHOAI),       │
+│    /v2/docs, /v2/models/{m}[/versions/{v}]/{ready,infer,generate,            │
+│    infer_stream,generate_stream,docs}, /v2/repository/index,                 │
+│    /v2/repository/models/{m}/{load,unload}, runtime @custom_handler routes   │
+│  gRPC 8081: inference.GRPCInferenceService/* (incl. RuntimeSecurity,         │
+│    Repository*), inference.model_repository.ModelRepositoryService/*         │
+│                                                                              │
+│  [Prometheus - RHOAI monitoring] [PLATFORM]                                  │
+│         │ Port: 8082/TCP   Protocol: HTTP   Encryption: None   Auth: None    │
+│         └──────────────────────────────────────► Predictor Pod /metrics      │
+│                                                                              │
+│  [Any pod with network reach] (no NetworkPolicy shipped in repo)             │
+│         │ Port: 8081/TCP gRPC  or  8080/TCP HTTP (bypassing proxy)           │
+│         │ Encryption: None   Auth: None                                      │
+│         └──────────────────────────────────────► infer / load / unload       │
+│                                                                              │
+│  [KServe storage-initializer] (init container) [PLATFORM]                    │
+│         │ writes model artifacts to shared volume /mnt/models (filesystem)   │
+│         │ mlserver start /mnt/models reads model-settings.json + artifacts   │
+│         │                                                                    │
+│         │ Port: 443/TCP                                                      │
+│         │ Protocol: HTTPS                                                    │
+│         │ Encryption: TLS                                                    │
+│         │ Auth: Storage credentials (KServe-managed Secret)                  │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                           │
+│                                                                              │
+│  [Model Storage - S3 / PVC / OCI modelcar]                                   │
+│  - Purpose: model artifacts                                                  │
+│  - Auth: storage credentials consumed by storage-initializer, not MLServer   │
+│                                                                              │
+│  OPTIONAL EGRESS (all disabled / unset in RHOAI templates)                   │
+│  [Kafka brokers]  MLSERVER_KAFKA_SERVERS (default localhost:9092)            │
+│  - Port: 9092/TCP  Protocol: Kafka  Encryption: NONE (no SSL)  Auth: NONE    │
+│  [OTLP collector] MLSERVER_TRACING_SERVER                                    │
+│  - Port: 4317/TCP (typical)  Protocol: gRPC  Encryption: exporter default    │
+│  - Auth: None                                                                │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- MLServer ships no ClusterRoles, Roles or RoleBindings and makes no Kubernetes API calls.
+- The predictor pod runs under the namespace ServiceAccount selected by KServe.
+- kube-rbac-proxy (platform, optional) performs TokenReview / SubjectAccessReview.
+
+Authentication & Authorization:
+- REST 8080 (/v2/*), GET/POST: none in-process; kube-rbac-proxy sidecar when
+  InferenceService auth is enabled (OpenShift OAuth / ServiceAccount token).
+- gRPC 8081: none in-process; port not declared in RHOAI templates, so it is not
+  routed through the proxy. Reachable by pod IP unless NetworkPolicy blocks it.
+- /metrics 8082: none. Open to anything that can reach the pod.
+- Model repository API (load/unload over REST and gRPC): any caller that reaches
+  the pod can unload the served model or reload it from disk.
+
+Application-level controls (RHOAI fork, mlserver/settings.py):
+- Mode: PRODUCTION when /etc/mlserver/trusted-runtimes.json exists (image-baked,
+  file 0444, dir 0555); otherwise DEVELOPMENT (everything allowed).
+- Trusted runtimes allowlist:
+    CPU image : mlserver_sklearn.SKLearnModel, mlserver_xgboost.XGBoostModel,
+                mlserver_lightgbm.LightGBMModel, mlserver_onnx.OnnxModel
+    CUDA image: mlserver_onnx.OnnxModel
+  Checked twice: pydantic validator at settings parse + `implementation` property.
+- PRODUCTION mode rejects environment_tarball / environment_path (blocks
+  tarfile.extractall in mlserver/env.py) and wildcard/regex CORS origins.
+- Effective policy exposed via GET /v2/runtimes and gRPC RuntimeSecurity.
+
+Service Mesh Configuration:
+- None defined in repo. Pod-to-pod traffic is plaintext unless the platform adds
+  mesh mTLS or NetworkPolicy.
+
+Secrets:
+- None read by MLServer. Storage credentials are consumed by KServe's
+  storage-initializer before MLServer starts.
+- Kafka / OTLP endpoints come from env vars with no credentials.
+
+TLS / FIPS:
+- No server TLS: gRPC uses add_insecure_port (mlserver/grpc/server.py:88); uvicorn
+  has no ssl_* options (mlserver/rest/server.py:77-100). TLS must be platform-terminated.
+- OpenSSL from RHEL 9.8 AIPCC base for outbound clients (aiohttp/urllib3/requests).
+- grpcio bundles BoringSSL statically: FIPS gap if gRPC TLS is ever enabled.
+- Hashing: SHA-256 only for env tarball cache keys (path blocked in PRODUCTION).
+- No JWT library, no token handling in-process.
+- `mlserver infer --insecure` disables TLS verification (batch CLI client only).
+
+Build supply chain:
+- Prebuilt mlserver*==1.7.1+rhaiv.11 wheels installed with --no-deps --require-hashes
+  from RHEL AI PyPI (rhoai/3.6/cpu-ubi9, rhoai/3.6/cuda12.9-ubi9).
+- Konflux hermetic build (hermetic: true, pip prefetch via Hermeto).
+- Base images pinned by digest: cpu-el9.8:3.6, cuda-12.9-el9.8:3.6.
+- Repo source can drift from the shipped wheel.
+
+Key Risks:
+1. Unauthenticated, undeclared gRPC listener on 8081 (infer + load/unload).
+2. No in-process auth/TLS; protection depends on optional kube-rbac-proxy and NetworkPolicy.
+3. joblib/pickle deserialization in mlserver-sklearn: write access to model storage
+   = code execution in the pod. Mitigate with storage access control and provenance.
+4. /metrics on 8082 is open to anything with network reach.
+5. Optional Kafka client has no SSL/SASL; enabling it yields plaintext, unauthenticated traffic.
+

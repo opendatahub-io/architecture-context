@@ -1,0 +1,63 @@
+sequenceDiagram
+    participant Client as Agent / MCP Client
+    participant Praxis as Praxis Gateway<br/>mcp → policy filter<br/>Host-defined port, TLS at gateway
+    participant PPE as PPE (in-process)<br/>praxis-policy
+    participant IdP as OIDC IdP<br/>443/TCP HTTPS TLS 1.2+
+    participant K8s as Kubernetes API<br/>443/TCP (6443) HTTPS
+    participant Vault as HashiCorp Vault<br/>8200/TCP HTTPS TLS 1.2+
+    participant Valkey as Valkey<br/>6379/TCP rediss TLS
+    participant Backend as MCP Tool Backend<br/>Backend-defined port
+
+    Note over Client,Backend: Flow 1: MCP tool call with policy enforcement
+
+    Client->>Praxis: 1. JSON-RPC tools/call over HTTP<br/>Auth: Bearer JWT / API key / Basic
+    Praxis->>PPE: Invoke hooks (in-process Rust API)
+
+    alt identity/jwt
+        PPE->>IdP: 2. JWKS / OIDC discovery (cached)<br/>HTTPS 443, no auth
+        IdP-->>PPE: Signing keys
+    else kubernetes-token-review
+        PPE->>K8s: 2. POST /apis/authentication.k8s.io/v1/tokenreviews<br/>Reviewer bearer token
+        K8s-->>PPE: TokenReview status
+    else oauth-introspection
+        PPE->>IdP: 2. RFC 7662 introspection<br/>Client credentials
+        IdP-->>PPE: Active / claims
+    end
+
+    alt Embedded PDP
+        PPE->>PPE: 3. APL predicates + Cedar / CEL / OPA (in-process)
+    else kubernetes-sar
+        PPE->>K8s: 3. POST /apis/authorization.k8s.io/v1/subjectaccessreviews<br/>Reviewer bearer token
+        K8s-->>PPE: allowed / denied (on_error = deny)
+    end
+
+    alt Deny
+        PPE-->>Praxis: Deny decision + audit event
+        Praxis-->>Client: JSON-RPC error -32001
+    else Allow
+        alt delegator/oauth
+            PPE->>IdP: 4. RFC 8693 token exchange<br/>HTTPS 443, client credentials
+            IdP-->>PPE: Audience-scoped token
+        else delegator/vault
+            PPE->>Vault: 4. KV v2 read<br/>HTTPS 8200, AppRole / token
+            Vault-->>PPE: Downstream credential
+        end
+        PPE-->>Praxis: Allow + delegated token
+        Praxis->>Backend: 5. Forward tool call (router / load_balancer)<br/>Delegated, audience-scoped token
+        Backend-->>Praxis: Tool result
+        Praxis->>PPE: 6. cmf.tool_post_invoke
+        PPE->>PPE: Result redaction
+        PPE->>Valkey: Write session taint labels (or in-memory)<br/>rediss 6379, password
+        PPE-->>Praxis: Redacted result + audit event
+        Praxis-->>Client: 7. JSON-RPC response
+    end
+
+    Note over PPE,Valkey: Flow 2: Out-of-band approval (CIBA elicitation)
+
+    PPE->>IdP: 1. CIBA backchannel authentication request<br/>HTTPS 443, client credentials
+    IdP-->>PPE: auth_req_id
+    PPE->>Valkey: 2. Store CIBA correlation (or in-memory)<br/>RESP 6379 TLS, password
+    loop Poll until approved / denied / expired
+        PPE->>IdP: 3. Token endpoint poll<br/>HTTPS 443, client credentials + auth_req_id
+        IdP-->>PPE: pending / approved / denied
+    end

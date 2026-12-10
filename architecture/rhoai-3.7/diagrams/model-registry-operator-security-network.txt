@@ -1,0 +1,213 @@
+model-registry-operator: Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/model-registry-operator.md
+Commit: f3cdccf4c12327f7f358ccb695325631fd490d38 (v0.3.18)
+
+═══════════════════════════════════════════════════════════════════════════════
+A. DATA-PLANE PATH: Registry / Catalog REST API
+═══════════════════════════════════════════════════════════════════════════════
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                       │
+│                                                                             │
+│  [API Client / SDK / Dashboard user]                                        │
+│         │                                                                   │
+│         │ Port: 443/TCP                                                     │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS (gateway / router termination)                    │
+│         │ Auth: Bearer token (OpenShift user or ServiceAccount)             │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS                                                                    │
+│                                                                             │
+│  [data-science-gateway]  HTTPRoute model-registry-{name}                    │
+│  - Host: {GATEWAY_DOMAIN}, path /model-registry/{name}/                     │
+│  - Port: 443/TCP → backend 8443/TCP                                         │
+│  - TLS: gateway termination; backend TLS governed by platform gateway       │
+│    config (no DestinationRule/BackendTLSPolicy in this repo)                │
+│  [data-science-gateway]  HTTPRoute model-catalog → 8443/TCP                 │
+│                                                                             │
+│  [OpenShift Router]  (alternative / optional)                               │
+│  - Route {name}-https: {name}-rest.{domain}, 443/TCP, reencrypt (service-ca)│
+│    (only when serviceRoute: enabled)                                        │
+│  - Route model-catalog-https: model-catalog.{domain}, 443/TCP, reencrypt    │
+│  - Route {name}-http: 80/TCP plaintext (legacy, non-proxy mode only)        │
+│         │                                                                   │
+│         │ Port: 8443/TCP                                                    │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS (cluster TLS profile, service-ca serving cert)    │
+│         │ Auth: Bearer token forwarded                                      │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  REGISTRY NAMESPACE (per-registry NetworkPolicy: ingress only from          │
+│  router/gateway and AutoML UI BFF)                                          │
+│                                                                             │
+│  [{registry-name} pod]                                                      │
+│  - ServiceAccount: {registry-name}  (bound to system:auth-delegator)        │
+│  - Container kube-rbac-proxy  8443/TCP HTTPS                                │
+│      TLS flags derived from APIServer tlsSecurityProfile (FIPS-filtered)    │
+│      AuthN: TokenReview  ──────────────┐                                    │
+│      AuthZ: SubjectAccessReview        │ 6443/TCP HTTPS TLS 1.2+            │
+│             get services/{name}        │ SA token (auth-delegator)          │
+│             granted to Group           ▼                                    │
+│             {registry-name}-users   [kube-apiserver]                        │
+│         │                                                                   │
+│         │ Port: 8080/TCP                                                    │
+│         │ Protocol: HTTP                                                    │
+│         │ Encryption: None (in-pod localhost)                               │
+│         │ Auth: None (trusts proxy)                                         │
+│         ▼                                                                   │
+│  - Container rest-container  8080/TCP HTTP  (/readyz, /readyz/health,       │
+│    /readyz/isDirty probes)                                                  │
+│         │                                                                   │
+│         │ Port: 5432/TCP                                                    │
+│         │ Protocol: PostgreSQL                                              │
+│         │ Encryption: NONE by default (sslmode=disable)  ⚠                  │
+│         │ Auth: Password ({registry-name}-postgres-credentials)             │
+│         ▼                                                                   │
+│  [{registry-name}-postgres]  PostgreSQL 16, PVC, postgres NetworkPolicy     │
+│                                                                             │
+│   ...or alternatively ─────────────────────────────────────────┐            │
+├────────────────────────────────────────────────────────────────┼────────────┤
+│  EXTERNAL SERVICES                                             ▼            │
+│                                                                             │
+│  [External PostgreSQL / MySQL]  5432/TCP or 3306/TCP                        │
+│  - Encryption: optional TLS (sslmode / ssl-cert flags)                      │
+│  - Auth: password Secret or client certificate (user-provided)              │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  CATALOG NAMESPACE (singleton, shared)                                      │
+│                                                                             │
+│  [model-catalog pod]  SA: model-catalog (system:auth-delegator)             │
+│  - kube-rbac-proxy 8443/TCP HTTPS, SAR get services/model-catalog           │
+│      granted to system:authenticated (any authenticated user can read)      │
+│  - catalog REST 8080/TCP HTTP (localhost)                                   │
+│  - init: catalog-data-init, benchmark data, catalog-content-validation      │
+│         │ 5432/TCP PostgreSQL, Encryption: Unknown, Auth: Password          │
+│         ▼                                                                   │
+│  [model-catalog-postgres]  PostgreSQL 16                                    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+═══════════════════════════════════════════════════════════════════════════════
+B. CONTROL-PLANE PATH: Operators
+═══════════════════════════════════════════════════════════════════════════════
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  CLUSTER CONTROL PLANE                                                      │
+│                                                                             │
+│  [rhods-operator] ──6443/TCP HTTPS TLS 1.2+, SA token──▶ create AIHub CR    │
+│  [User/Dashboard] ──6443/TCP HTTPS TLS 1.2+, user token──▶ ModelRegistry    │
+│                                                                             │
+│  [kube-apiserver]                                                           │
+│         │ Port: 9443/TCP (via Service 443/TCP)                              │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS (cluster profile, service-ca cert, caBundle)      │
+│         │ Auth: Kubernetes admission (NetworkPolicy: host-network ns only)  │
+│         ▼                                                                   │
+├─────────────────────────────────────────────────────────────────────────────┤
+│  OPERATOR NAMESPACE: opendatahub                                            │
+│  (NetworkPolicy: ingress restricted; EGRESS UNRESTRICTED ⚠ RHOAIENG-90747)  │
+│                                                                             │
+│  [aihub-controller-manager]                                                 │
+│  - SA: aihub-controller-manager                                             │
+│  - 8443/TCP /metrics HTTPS (aihub-controller-manager-metrics-tls, service-ca)│
+│  - 8081/TCP /healthz, /readyz HTTP (no auth)                                │
+│  - Applies child bundle from /opt/manifests-template                        │
+│                                                                             │
+│  [model-registry-operator-controller-manager]                               │
+│  - SA: model-registry-operator-controller-manager                           │
+│  - 9443/TCP webhooks: mutate / validate ModelRegistry, /convert             │
+│    (ENABLE_WEBHOOKS=true only via ODH overlay patch)                        │
+│  - 8443/TCP /metrics HTTPS, 8081/TCP health                                 │
+│                                                                             │
+│  [catalog-controller-manager]                                               │
+│  - SA: catalog-controller-manager                                           │
+│  - 9443/TCP webhook: validate Catalog (CREATE, timeout 5s)                  │
+│    cert: catalog-webhook-service (service-ca)                               │
+│  - 8081/TCP health; metrics not exposed via Service                         │
+│         │                                                                   │
+│         │ Port: 6443/TCP                                                    │
+│         │ Protocol: HTTPS                                                   │
+│         │ Encryption: TLS 1.2+                                              │
+│         │ Auth: ServiceAccount token                                        │
+│         ▼                                                                   │
+│  [kube-apiserver]  watch/CRUD; read APIServer, Ingress, Proxy config        │
+│                                                                             │
+│  [catalog-controller-manager] ──443/TCP HTTPS, pull secret──▶               │
+│        Image registries (ImageStream import of catalog data images)         │
+│                                                                             │
+│  [Prometheus] ──8443/TCP HTTPS, Bearer → TokenReview + SAR──▶ /metrics      │
+│        (NetworkPolicy limits metrics ingress to monitoring namespaces)      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+TLS Configuration:
+- All managers read APIServer/cluster tlsSecurityProfile (honouring tlsAdherence)
+  for webhook and metrics servers; SecurityProfileWatcher restarts on change.
+- Default: Intermediate (TLS 1.2 min). Max version unconstrained. ALPN h2/http1.1.
+- kube-rbac-proxy flags (--tls-min-version, --tls-cipher-suites, curves) derived
+  from same profile. FIPS mode strips non-FIPS ciphers and X25519 /
+  X25519MLKEM768. Custom profiles below TLS 1.2 fail closed.
+- No InsecureSkipVerify. odh-trusted-ca-bundle mounted for cluster CAs.
+- Build: CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime, UBI 10, runs as UID 65532.
+
+RBAC Summary:
+- ClusterRole: model-registry-operator-manager-role
+  (SA model-registry-operator-controller-manager)
+  - core: configmaps, PVCs, secrets, serviceaccounts, services: full CRUD
+  - core: endpoints, pods, pods/log: get, list, watch
+  - apps: deployments: full CRUD
+  - modelregistry.opendatahub.io: modelregistries (+status, +finalizers)
+  - rbac.authorization.k8s.io: roles, rolebindings, clusterrolebindings: full CRUD
+  - user.openshift.io: groups: create, delete, get, list, update, watch
+  - networking.k8s.io networkpolicies, route.openshift.io routes(+custom-host),
+    gateway.networking.k8s.io httproutes: full CRUD; referencegrants: create,get,list,watch
+  - migration.k8s.io: storageversionmigrations: full CRUD
+  - authentication/authorization: tokenreviews, subjectaccessreviews: create
+  - components.platform.opendatahub.io modelregistries,
+    services.platform.opendatahub.io auths, apiextensions CRDs: get, list, watch
+- ClusterRole: catalog-manager-role (SA catalog-controller-manager)
+  - CRUD on configmaps, secrets, PVCs, services, SAs, deployments, catalogs,
+    imagestreams, routes, httproutes, roles/bindings, networkpolicies
+- ClusterRole: aihub-manager-role (SA aihub-controller-manager)
+  - aihubs (+status, +finalizers), catalogs: CRUD
+  - CRDs, mutating/validatingwebhookconfigurations, clusterroles: create/patch/...
+  - namespaces: create, get, list, watch; servicemonitors, templates: CRUD
+  - ⚠ Superset of all child operator permissions (escalation-prevention
+    requirement). Documented CWE-269/CWE-732 risk; minimal-superset CI check
+    is a follow-up.
+- metrics-auth-role (per operator): tokenreviews, subjectaccessreviews: create
+- metrics-reader: nonResourceURL /metrics: get
+- tls-profile-reader: config.openshift.io apiservers: get, list, watch
+- Operand bindings:
+  - {registry-name}-auth-delegator, model-catalog-auth-delegator → system:auth-delegator
+  - {registry-name}-users (Group) → Role registry-user-{name}: get services, endpoints
+  - model-catalog-authenticated (system:authenticated) → Role model-catalog: get services
+  - model-catalog-admin-binding (platform Auth admin groups) → model-catalog-admin:
+    configmaps, secrets get/list/patch/update/watch
+- User-facing: modelregistry-admin-role / -editor-role / -viewer-role
+
+Service Mesh Configuration:
+- None. No PeerAuthentication, DestinationRule or AuthorizationPolicy is created.
+  Legacy Istio fields remain only in the v1alpha1 API.
+- Authentication is delegated to kube-rbac-proxy sidecars (TokenReview + SAR).
+
+Network Policies:
+- Registry ingress: from router/gateway and AutoML UI BFF only
+- PostgreSQL: postgres-network-policy restricts DB ingress to the registry pod
+- Operator pods: metrics ingress from monitoring namespaces; webhook 9443 from
+  host-network namespace; egress: [{}] (unrestricted)
+
+Secrets:
+- {registry-name}-kube-rbac-proxy (kubernetes.io/tls) - proxy serving cert, service-ca, auto-rotate
+- model-catalog-kube-rbac-proxy (kubernetes.io/tls) - catalog proxy cert, service-ca, auto-rotate
+- catalog-webhook-service (kubernetes.io/tls) - catalog webhook cert, service-ca, auto-rotate
+- aihub-controller-manager-metrics-tls (kubernetes.io/tls) - AIHub metrics cert, service-ca, auto-rotate
+- {registry-name}-postgres-credentials (Opaque) - generated DB password (crypto/rand), no rotation
+- model-catalog-postgres (Opaque) - catalog DB credentials, operator template, no rotation
+- User DB secrets (referenced) - external DB password, SSL cert/key, MySQL creds; user-managed
+
+Risks:
+- ⚠ Operator-provisioned PostgreSQL sslmode=disable by default (plaintext in-namespace)
+- ⚠ Operator pod egress unrestricted (RHOAIENG-90747)
+- ⚠ AIHub ClusterRole holds union of child permissions + CRD/webhook/ClusterRole/Namespace mgmt
+- ⚠ ModelRegistry webhook disabled in base manager; name-uniqueness depends on ODH overlay
+- ⚠ Operator SAs can read Secrets cluster-wide
+- Catalog readable by any authenticated user (by design)

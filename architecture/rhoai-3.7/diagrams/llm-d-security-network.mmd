@@ -1,0 +1,81 @@
+graph TB
+    subgraph External["EXTERNAL / CLIENT (Untrusted)"]
+        Client["Client<br/>No auth in guides<br/>Client-asserted x-llm-d-inference-fairness-id<br/>and x-llm-d-inference-objective headers"]
+    end
+
+    subgraph Ingress["INGRESS (Gateway API)"]
+        GW["Gateway llm-d-inference-gateway<br/>Istio GatewayClass on OpenShift<br/>Listener 80/TCP HTTP, no TLS<br/>Service ClusterIP by default<br/>allowedRoutes: All namespaces"]
+    end
+
+    subgraph GuideNS["GUIDE NAMESPACE (no NetworkPolicy, no ResourceQuota)"]
+        direction TB
+        EPP["llm-d-router EPP<br/>Svc release-epp ClusterIP<br/>9002/TCP gRPC ext-proc, TLS optional<br/>9090/TCP HTTP metrics, no auth<br/>InferencePool failureMode: FailOpen"]
+        VLLM["Model server pods (vLLM)<br/>SA: sa, automountServiceAccountToken false<br/>8000/TCP HTTP, no TLS, no auth<br/>reached by pod IP via InferencePool"]
+        subgraph DecodePod["Decode pod (P/D)"]
+            Sidecar["routing-proxy sidecar<br/>8000/TCP HTTP<br/>--secure-serving=false"]
+            DecodeVLLM["decode vLLM<br/>8200/TCP HTTP"]
+        end
+        Prefill["Prefill vLLM pod<br/>8000/TCP HTTP<br/>NIXL 5600/TCP"]
+        Secret["Secret llm-d-hf-token<br/>Opaque, manual, no rotation"]
+        HostPath["hostPath /var/model-cache (OCP)<br/>node-wide, SELinux container_file_t"]
+        Squid["multimedia-downloader (Squid)<br/>Svc 80/TCP -> 3128/TCP<br/>optional SSL-bump MITM CA"]
+        IPod["interactive-pod (debug)<br/>Role: secrets + RBAC write,<br/>wildcard llm-d.ai / serving.kserve.io"]
+    end
+
+    subgraph MeshNS["MODELEXPRESS GUIDE (Istio mTLS STRICT)"]
+        MX["modelexpress-server<br/>8001/TCP gRPC<br/>mTLS STRICT + AuthorizationPolicy<br/>allow decode SA principal only"]
+    end
+
+    subgraph RDMAFabric["RDMA FABRIC (SR-IOV RoCE on OCP)"]
+        NIXL["NIXL / UCX KV transfer<br/>unencrypted<br/>caps: IPC_LOCK, SYS_RAWIO, NET_ADMIN, NET_RAW"]
+    end
+
+    subgraph OCPMon["OPENSHIFT PLATFORM"]
+        Prom["Prometheus (UWM)<br/>PodMonitor"]
+        KEDA["KEDA operator<br/>SA keda-epp-metrics-reader"]
+        Thanos["Thanos Querier<br/>9091/TCP HTTPS<br/>service-ca TLS, kube-rbac-proxy"]
+        KAPI["Kubernetes API<br/>6443/TCP HTTPS"]
+        OTel["OTel Collector<br/>4317/TCP gRPC OTLP<br/>plaintext"]
+    end
+
+    subgraph ExtSvc["EXTERNAL SERVICES"]
+        HF["huggingface.co<br/>443/TCP HTTPS<br/>Bearer HF_TOKEN"]
+        Origins["Remote multimedia origins<br/>443/TCP HTTPS"]
+    end
+
+    Client -->|HTTP/80<br/>plaintext<br/>no auth| GW
+    GW -->|gRPC/9002 ext-proc<br/>TLS optional<br/>no auth| EPP
+    GW -->|HTTP/8000<br/>plaintext<br/>no auth| VLLM
+    GW -->|HTTP/8000<br/>plaintext<br/>no auth| Sidecar
+    Sidecar -->|HTTP/8000<br/>plaintext| Prefill
+    Sidecar -->|HTTP/8200<br/>localhost| DecodeVLLM
+    Prefill -->|5600/TCP + RDMA<br/>unencrypted| NIXL
+    NIXL --> DecodeVLLM
+    VLLM -.->|HTTPS/443<br/>Bearer HF_TOKEN| HF
+    Secret -.->|env HF_TOKEN| VLLM
+    HostPath -.->|model weights| VLLM
+    VLLM -.->|HTTP proxy 80/3128| Squid
+    Squid -->|HTTPS/443<br/>TLS re-originated| Origins
+    DecodeVLLM -->|gRPC/8001<br/>mTLS STRICT<br/>SPIFFE principal| MX
+    Prom -->|HTTP/9090, 8000<br/>no auth| EPP
+    Prom -->|HTTP/8000 /metrics| VLLM
+    KEDA -->|HTTPS/9091<br/>TLS service-ca<br/>Bearer SA token| Thanos
+    KEDA -->|HTTPS/6443<br/>KEDA SA| KAPI
+    EPP -.->|gRPC/4317 OTLP<br/>plaintext| OTel
+    IPod -.->|HTTPS/6443<br/>namespace-admin equivalent| KAPI
+
+    classDef external fill:#f9f9f9,stroke:#999,stroke-width:2px
+    classDef ingress fill:#ffe6cc,stroke:#d79b00,stroke-width:2px
+    classDef internal fill:#dae8fc,stroke:#6c8ebf,stroke-width:2px
+    classDef servicemesh fill:#d5e8d4,stroke:#82b366,stroke-width:2px
+    classDef platform fill:#e1d5e7,stroke:#9673a6,stroke-width:2px
+    classDef externalservice fill:#fff2cc,stroke:#d6b656,stroke-width:2px
+    classDef risk fill:#f8cecc,stroke:#b85450,stroke-width:2px
+
+    class Client external
+    class GW ingress
+    class EPP,VLLM,Sidecar,DecodeVLLM,Prefill,NIXL internal
+    class MX servicemesh
+    class Prom,KEDA,Thanos,KAPI,OTel platform
+    class HF,Origins externalservice
+    class Secret,HostPath,Squid,IPod risk

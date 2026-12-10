@@ -1,0 +1,60 @@
+sequenceDiagram
+    %% praxis-ai-grid-operator data flows (RHOAI 3.7)
+    participant Admin as Provider Admin
+    participant Enroll as Enrollment Service (hub)<br/>8443/TCP HTTPS
+    participant PG as PostgreSQL<br/>5432/TCP TLS verify-full
+    participant HubAPI as Hub Kubernetes API<br/>443/TCP
+    participant K8s as Site Kubernetes API<br/>443/TCP HTTPS
+    participant Op as grid-operator (leader)<br/>9090 HTTPS / 7946 UDP / 9091 mTLS
+    participant Prov as Provider backend / MCP / llm-d EPP<br/>provider-defined port
+    participant Peer as Peer site operators<br/>7946/UDP, 9091/TCP
+    participant GW as grid-gateway / Praxis gateway<br/>(+ overlay-sync)
+    participant Client as Inference Client
+    participant PGW as Provider gateway (remote site)<br/>mTLS listener
+    participant Backend as Private inference backend
+
+    rect rgb(235, 245, 255)
+    Note over Admin,Op: Flow 3 - Site enrollment and renewal
+    Admin->>Enroll: POST /v1alpha1/enrollmenttokens<br/>Bearer token (TokenReview + SAR, aud grid-enrollment)
+    Enroll->>PG: Store invite hash (single use, ≤7 days)<br/>TLS verify-full, SCRAM or client cert
+    Enroll-->>Admin: Invite token (carried out of band into Secret + CA bundle)
+    Op->>Enroll: POST /v1alpha1/enrollments<br/>CSR + invite token, CA-pinned TLS
+    Enroll->>PG: Consume invite + audit record (one transaction)
+    Enroll->>HubAPI: Record approved CertificateSigningRequest (optional)<br/>SA token
+    Enroll-->>Op: Site certificate (SPIFFE ID, 180d default)
+    Op->>K8s: Write Secret grid-site-identity<br/>SA token
+    Note over Op: Renew at 2/3 of lifetime
+    Op->>Enroll: POST /v1alpha1/rotations<br/>Auth: current site certificate
+    Enroll-->>Op: Renewed certificate
+    Op->>K8s: PATCH deployment/grid-gateway (roll)<br/>SA token
+    end
+
+    rect rgb(240, 255, 240)
+    Note over K8s,GW: Flow 1 - Provider state propagation and overlay publication
+    Op->>K8s: Watch GridNetwork, GridSite, InferenceProvider,<br/>AgentToolProvider, SiteInvite (HTTPS, SA token)
+    Op->>Prov: Health, GET /v1/models, MCP tools/list, GET /metrics<br/>Optional TLS/mTLS, Secret refs / 600s scraper SA token
+    Prov-->>Op: Health, models, tools, queue/KV metrics
+    Op->>Peer: SWIM membership + CRDT deltas<br/>7946/UDP AES-256-GCM, optional ECDSA P-256 signed state
+    Peer-->>Op: Remote provider/site CRDT state
+    Note over Op: Merge view → access policy → scoring
+    Op->>K8s: Write routing overlay ConfigMap (versioned, SHA-256 digest)<br/>Patch GridNetwork.status.routingMapStatus
+    GW->>K8s: Watch overlay ConfigMap (or mounted file)<br/>HTTPS, SA token
+    K8s-->>GW: routing-overlay.json (keeps last-known-good)
+    end
+
+    rect rgb(255, 248, 230)
+    Note over Peer,GW: Flow 4 - Signal polling (signalTransport.mode: poll)
+    Peer->>Op: GET /v1/site/signals via grid-operator-signals LB<br/>9091/TCP mTLS, grid-CA client cert
+    Op-->>Peer: Provider signals snapshot
+    end
+
+    rect rgb(250, 240, 255)
+    Note over Client,Backend: Flow 2 - Inference request (data plane, operator NOT on path)
+    Client->>GW: POST /v1/chat/completions<br/>HTTPS TLS, API key / JWT
+    Note over GW: Route decision from local overlay
+    GW->>PGW: Forward request<br/>HTTPS mTLS, SPIFFE site cert (grid CA)
+    PGW->>Backend: Final hop<br/>Optional TLS, provider-owned credential injected
+    Backend-->>PGW: Completion
+    PGW-->>GW: Response
+    GW-->>Client: Response
+    end

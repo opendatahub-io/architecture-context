@@ -1,0 +1,124 @@
+praxis-praxis - Security Network Diagram (SAR)
+Source: architecture/rhoai-3.7/praxis-praxis.md
+Repository: https://github.com/praxis-proxy/praxis (upstream main @ 6a484e32, v0.8.0)
+
+NOTE: The repository has no Kubernetes manifests (no Deployment, Service, Route,
+NetworkPolicy, RBAC or Secrets). The topology below is the container/process
+view. The deploying operator or gateway (e.g. praxis-ai) supplies the K8s wiring.
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL / DOWNSTREAM (Untrusted)                                      │
+│                                                                         │
+│  [Downstream Client]                                                    │
+│         │                                                               │
+│         │ Port: 8080/TCP (container default; config-defined)            │
+│         │ Protocol: HTTP/1.1, HTTP/2, WebSocket, gRPC                   │
+│         │ Encryption: None by default; TLS 1.2/1.3 if listener `tls`    │
+│         │             (rustls + OpenSSL provider, SNI multi-cert)       │
+│         │ Auth: Per filter chain - mTLS client cert (ClientCertMode),   │
+│         │       SPIFFE X.509-SVID (experimental), policy engine (JWT,   │
+│         │       API key, OAuth, Cedar, CEL, OPA), basic auth            │
+│         │       (experimental), IP ACL, CSRF/CORS                       │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  PRAXIS PROCESS (container; non-root: `praxis` user / UID 1001 FIPS)    │
+│                                                                         │
+│  [Proxy listener]  bind 0.0.0.0:8080                                    │
+│         │                                                               │
+│         ▼                                                               │
+│  [Filter pipeline] (in-process, ArcSwap hot-reload)                     │
+│  - Request filters in order: request_id → router → policy/security →    │
+│    load_balancer; response filters run in reverse                       │
+│  - Any filter may short-circuit (deny / local response)                 │
+│  - Unconfigured security filters rejected unless                        │
+│    insecure_options.allow_open_security_filters                         │
+│                                                                         │
+│  [Health/metrics listener]  bind 127.0.0.1:9902 (default config)        │
+│  - GET /healthy, /ready, /metrics                                       │
+│  - Protocol: HTTP   Encryption: None   Auth: None                       │
+│  - May bind any interface                                               │
+│                                                                         │
+│  [Admin API listener]  admin.address (unset = disabled; docs: 9901)     │
+│  - GET /api/stats, /api/pipelines                                       │
+│  - GET/PUT /api/log-level                                               │
+│  - GET/PUT/DELETE /api/kv/{store}[/{key}]  (mutates in-memory KV)       │
+│  - Protocol: HTTP   Encryption: None   Auth: NONE                       │
+│  - Protection: loopback bind + loopback Host header check only          │
+│  - Public bind requires insecure_options.allow_public_admin             │
+│         │                                                               │
+│         │ Port: config-defined                                          │
+│         │ Protocol: HTTP/1.1, HTTP/2, gRPC, WebSocket, TCP              │
+│         │ Encryption: Optional TLS 1.2/1.3; verification ON by default  │
+│         │             (disable requires allow_tls_no_verify; no-SNI     │
+│         │             requires its own insecure flag)                   │
+│         │ Auth: Optional upstream client cert (mTLS) /                  │
+│         │       credential_injection                                    │
+│         ▼                                                               │
+├─────────────────────────────────────────────────────────────────────────┤
+│  UPSTREAM SERVICES (config-defined clusters)                            │
+│                                                                         │
+│  [Upstream cluster endpoints]                                           │
+│  - Private/loopback upstreams, endpoints and health checks rejected     │
+│    unless insecure_options.allow_private_upstreams                      │
+│  [Active health-check targets]                                          │
+│  - HTTP / TCP / gRPC; TLS behind `tls-health-check` feature; no auth    │
+├─────────────────────────────────────────────────────────────────────────┤
+│  OPTIONAL EXTERNAL SERVICES (feature-gated)                             │
+│                                                                         │
+│  [OTLP collector]           feature `otel`                              │
+│  - Port: config (e.g. 4317/TCP)  Protocol: gRPC or HTTP/protobuf        │
+│  - Encryption: TLS optional (tls-roots)  Auth: optional otlp_headers    │
+│                                                                         │
+│  [Vault / Valkey / OAuth-OIDC IdP / CIBA]   policy features             │
+│  - Port: config-defined  Protocol: HTTPS / Redis                        │
+│  - Encryption + Auth: builtin-dependent                                 │
+│                                                                         │
+│  [Syslog]                   feature `access-log-syslog`                 │
+│  - Protocol: UDP / TCP / unix socket  Encryption: None  Auth: None      │
+└─────────────────────────────────────────────────────────────────────────┘
+
+Inbound Probes:
+- Kubelet / container HEALTHCHECK / Prometheus → 9902/TCP HTTP, plaintext, no auth
+
+RBAC Summary:
+- Not applicable. No ClusterRoles, Roles, RoleBindings or ServiceAccounts in
+  the repository; the binary does not call the Kubernetes API.
+
+Service Mesh Configuration:
+- None in repository (no PeerAuthentication / AuthorizationPolicy).
+- Praxis can itself act as an east/west sidecar or ingress gateway.
+
+Network Policy:
+- None in repository. Egress restriction is application-level
+  (private/loopback upstream blocking by default).
+
+Secrets (file-based; no Kubernetes Secret objects defined):
+- Listener cert/key PEM files (mounted) - server TLS, SNI multi-cert;
+  hot-reloaded on change (config-reload feature); keys held in Zeroizing buffers
+- CA bundle PEM (mounted) - client-cert verification / upstream CA; hot-reloaded
+- Upstream client cert/key (mounted) - upstream mTLS; hot-reloaded
+- credential_injection values (config, secrecy::SecretString) - no rotation
+
+Crypto / FIPS:
+- All TLS via a single rustls provider (rustls-openssl) dynamically linking
+  system libcrypto.so.3; no aws-lc-rs/ring fallback in the TLS path
+- TLS min_version 1.2 or 1.3; ciphers: TLS1.3 AES-GCM/ChaCha20,
+  TLS1.2 ECDHE-ECDSA/RSA AES-GCM/ChaCha20 (ChaCha20 not FIPS-approved)
+- FIPS image (Containerfile.fips, UBI9 digest-pinned, rust-toolset):
+  features pingora,config-reload,admin-api - policy engine excluded
+- Standard image (Containerfile, Alpine 3.24): includes policy engine
+  (RustCrypto sha2/hmac, aws-lc-rs via jsonwebtoken) - NOT FIPS-clean
+- CI enforces dependency graph with cargo fips-check + fips-check.toml
+
+Build Hermeticity Gaps:
+- No rpms.lock.yaml, no Hermeto prefetch, no Konflux Dockerfile on upstream main
+- Cargo.lock used with --locked; toolchain stage cargo-installs from crates.io/git
+
+Key Risks for SAR:
+1. Admin /api/* is unauthenticated; loopback binding is the only control
+   and it can mutate runtime state (KV stores, log level).
+2. Health/metrics and default proxy listener are plaintext unless TLS configured.
+3. Build feature set changes the attack surface and crypto graph; experimental
+   features (forward-proxy, spiffe, basic-auth-filter, otel, ...) log a warning.
+4. Network backend is a temporary Pingora fork (quixotic-plecostomus-*);
+   tokio pinned ~1.54.1 - supply-chain / upgrade-tracking risk.

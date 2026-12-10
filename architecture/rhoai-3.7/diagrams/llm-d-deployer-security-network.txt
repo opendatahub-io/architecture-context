@@ -1,0 +1,173 @@
+llm-d-deployer — Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-deployer.md
+Chart: llm-d v1.0.23 (commit 6f5b363), DEPRECATED upstream on 2025-07-25
+Note: The chart is not a supported RHOAI delivery vehicle. RHOAI ships llm-d via
+      KServe LLMInferenceService. Defaults below are demo-grade.
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                        │
+│                                                                              │
+│  [Inference Client]                                                          │
+│         │                                                                    │
+│         │ Port: 80/TCP (443/TCP only if ingress.tls.enabled=true)            │
+│         │ Protocol: HTTP                                                     │
+│         │ Encryption: None (default)                                         │
+│         │ Auth: None                                                         │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS / NODE EXPOSURE                                                     │
+│                                                                              │
+│  [Fallback Ingress  <release>-inference-gateway]  (networking.k8s.io/v1)     │
+│  - Rendered only when gateway.serviceType=NodePort                           │
+│  - Host: <gateway>.<clusterRouterBase or localhost>                          │
+│  - TLS: edge, optional secretName, OFF by default                            │
+│                                                                              │
+│  [EPP NodePort Service  <msvc>-epp-service]  !! RISK                         │
+│  - 9002/TCP gRPC ext-proc, 9003/TCP gRPC health, 9090/TCP metrics            │
+│  - Exposed on every node                                                     │
+│         │                                                                    │
+│         │ Port: 80/TCP   Protocol: HTTP   Encryption: None   Auth: None      │
+│         ▼                                                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER NETWORK (no NetworkPolicies; no mesh mTLS policy; no authz policy)  │
+│                                                                              │
+│  [Inference Gateway  <release>-inference-gateway]  (Gateway API v1)          │
+│  - Namespace: release ns (default: llm-d)                                    │
+│  - Provider: Istio 1.27-alpha (default) / kgateway v2.0.3 / GKE L7           │
+│  - Listener: 80/TCP HTTP, no TLS                                             │
+│  - Label istio.io/enable-inference-extproc: "true"                           │
+│  - Service: ClusterIP (Istio annotation) / NodePort (other providers)        │
+│         │                                                                    │
+│         ├──► Port: 9002/TCP                                                  │
+│         │    Protocol: gRPC (envoy.service.ext_proc.v3.ExternalProcessor)    │
+│         │    Encryption: TLS, self-signed; DestinationRule                   │
+│         │                insecureSkipVerify: true                            │
+│         │    Auth: None                                                      │
+│         │    ▼                                                               │
+│         │  [Endpoint Picker (EPP)]  llm-d-inference-scheduler:v0.1.0         │
+│         │  - Namespace: ModelService ns                                      │
+│         │  - ServiceAccount: <sanitized-model-name>-epp-sa                   │
+│         │  - Scorers: prefix (w=2), load (w=1), kvcache (off), session (off) │
+│         │       │                                                            │
+│         │       │ Port: 8100/TCP  Protocol: RESP  Encryption: None           │
+│         │       │ Auth: None (redis.auth.enabled=false)                      │
+│         │       ▼                                                            │
+│         │  [Redis  <release>-redis-master]  quay.io/sclorg/redis-7-c9s:c9s   │
+│         │  - Service 8100/TCP → 6379; no persistence                         │
+│         │  - Shared KV index for all ModelServices; no key isolation         │
+│         │                                                                    │
+│         └──► Port: 8000/TCP (InferencePool target)                           │
+│              Protocol: HTTP   Encryption: None   Auth: None                  │
+│              ▼                                                               │
+│  [Decode pod]  (headless Service <msvc>-decode)                              │
+│  - routing-proxy :8000 (llm-d-routing-sidecar:0.0.7, native sidecar)         │
+│      └─► vLLM :8001 HTTP, localhost (llm-d:0.0.8)                            │
+│  - NIXL side channel :5557/TCP                                               │
+│         │                                                                    │
+│         │ Port: 8000/TCP  Protocol: HTTP  Encryption: None  Auth: None       │
+│         │ (prefill hop when P/D triggered, --connector=nixlv2)               │
+│         ▼                                                                    │
+│  [Prefill pod]  (headless Service <msvc>-prefill)                            │
+│  - vLLM :8000 HTTP, NIXL :5557                                               │
+│         │                                                                    │
+│         │ Port: 5557/TCP + UCX data   Protocol: NIXL/UCX                     │
+│         │ Encryption: None   Auth: None   (KV-cache transfer to decode)      │
+│         ▼                                                                    │
+│  [Decode vLLM]                                                               │
+│                                                                              │
+│  Decode/Prefill ──► Redis 8100/TCP RESP, none (LMCache lookup, redis preset) │
+│                                                                              │
+│  [ModelService controller  <release>-modelservice]                           │
+│  - Image: ghcr.io/llm-d/llm-d-model-service:v0.0.15                          │
+│  - ServiceAccount: <release>-modelservice                                    │
+│  - Probes :8081 HTTP (/healthz, /readyz), no auth                            │
+│  - Service 8443/TCP HTTPS (inferred secure metrics; TokenReview/SAR)         │
+│  - runAsNonRoot, capabilities dropped                                        │
+│                                                                              │
+│  [Prometheus]                                                                │
+│  - vLLM /metrics 8000/TCP HTTP, no auth (15s)                                │
+│  - EPP  /metrics 9090/TCP HTTP, Bearer SA token (10s)                        │
+│                                                                              │
+│  [Grafana]  (quickstart, namespace llm-d-observability)                      │
+│  - Exposed via OpenShift Route grafana-route 443/TCP edge TLS                │
+│  - Local login, admin_password: "admin" hard-coded  !! RISK                  │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  CONTROL PLANE                                                               │
+│                                                                              │
+│  [kube-apiserver]  443/TCP HTTPS TLS                                         │
+│  - Controller: SA token, cluster-wide CRUD (incl. RoleBindings)              │
+│  - EPP: SA token, read pods/endpointslices/inferencepools/models             │
+│                                                                              │
+│  [Thanos Querier  thanos-querier.openshift-monitoring.svc]  9091/TCP HTTPS   │
+│  - From Grafana: tlsSkipVerify: true, Bearer grafana-sa-token  !! RISK       │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES (Egress)                                                  │
+│                                                                              │
+│  [huggingface.co]  443/TCP HTTPS TLS, Bearer HF_TOKEN                        │
+│  - vLLM model download (hf:// URIs), EPP tokenizer download                  │
+│  [ghcr.io, quay.io, docker.io]  443/TCP HTTPS TLS, optional pull secrets     │
+│  - Mutable tags, imagePullPolicy Always (incl. quay.io/curl/curl:latest)     │
+│  [github.com, gcr.io/istio-testing, cr.kgateway.dev, charts.bitnami.com,     │
+│   prometheus-community.github.io]  443/TCP HTTPS — installer-time only       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+Data Flow Summary:
+  Flow 1 Inference: Client →80 HTTP→ Gateway →9002 gRPC TLS(skip-verify)→ EPP
+                    [EPP →8100 RESP→ Redis] ; Gateway →8000 HTTP→ decode proxy
+                    → prefill 8000 HTTP → NIXL 5557 → decode vLLM 8001
+  Flow 2 Reconcile: User →443 HTTPS→ API ; controller →443 SA token→ API (watch,
+                    create children) ; vLLM/EPP →443 HTTPS HF_TOKEN→ huggingface
+  Flow 3 Metrics:   Prometheus → vLLM 8000 (none), EPP 9090 (bearer) ;
+                    Grafana → Thanos 9091 (TLS skip-verify, bearer)
+
+RBAC Summary:
+- ClusterRole: <release>-modelservice-manager  (ClusterRoleBinding → SA <release>-modelservice)
+  - core: configmaps, serviceaccounts — create, delete, get, list, patch, update, watch
+  - core: pods — get, list, watch
+  - core: services — create, delete, list, patch, update, watch
+  - apps: deployments — create, delete, get, list, patch, update, watch; deployments/scale — patch, update
+  - discovery.k8s.io: endpointslices — get, list, watch
+  - gateway.networking.k8s.io: httproutes — full CRUD
+  - inference.networking.x-k8s.io: inferencemodels, inferencepools — full CRUD
+  - llm-d.ai: modelservices — full CRUD; /finalizers update; /status get, patch, update
+  - rbac.authorization.k8s.io: rolebindings — full CRUD  !! cluster-wide
+- ClusterRole: <release>-modelservice-endpoint-picker
+  - Bound cluster-wide to the controller SA (so it can delegate) and, per ModelService,
+    via controller-created namespaced RoleBinding to the EPP SA
+  - inference.networking.x-k8s.io: inferencepools, inferencemodels — get, watch, list
+  - core: pods; discovery.k8s.io: endpointslices — get, watch, list
+  - tokenreviews, subjectaccessreviews — create
+- ClusterRole: <release>-modelservice-metrics-auth  (→ controller SA): tokenreviews, SARs — create
+- ClusterRole: <release>-modelservice-epp-metrics-scrape
+  (→ SA <release>-modelservice-epp-metrics-scrape and <sanitized-model-name>-epp-sa)
+  - pods get/watch/list; tokenreviews/SARs create; nonResourceURL /metrics get
+- ClusterRoles admin / editor / viewer for modelservices (unbound by default)
+- Role: <release>-modelservice-leader-election (release ns): services, events, leases
+- Quickstart Grafana SAs: view, cluster-monitoring-view,
+  openshift-cluster-monitoring-view, grafana-prometheus-reader (prometheuses get/list/watch)
+
+Service Mesh / Policy Configuration:
+- No PeerAuthentication, AuthorizationPolicy, AuthPolicy, NetworkPolicy, or kube-rbac-proxy
+- Istio DestinationRule toward EPP: tls insecureSkipVerify: true
+- redis.networkPolicy.enabled: false
+- global.security.allowInsecureImages: true
+
+Secrets:
+- llm-d-hf-token (Opaque, key HF_TOKEN) — Hugging Face access for vLLM and EPP;
+  manual / quickstart installer; no rotation
+- <release>-modelservice-epp-metrics-scrape-token (kubernetes.io/service-account-token)
+  — EPP ServiceMonitor bearer; legacy long-lived token; no rotation
+- llm-d-redis (Opaque, key redis-password) or redis.auth.existingSecret — only used
+  when Redis auth is enabled; no rotation
+- grafana-sa-token (kubernetes.io/service-account-token) — Grafana → Thanos; no rotation
+- icr-secret (dockerconfigjson) — Tekton CI image pulls
+
+Key Security Findings:
+1. Inference path is plaintext end to end and unauthenticated (Gateway :80, vLLM :8000/:8001).
+2. EPP gRPC TLS verification is disabled; EPP Service is NodePort (node-exposed).
+3. Redis has no auth, no TLS, no NetworkPolicy; shared across ModelServices.
+4. Controller holds cluster-wide CRUD on RoleBindings, Deployments, SAs and Services.
+5. Grafana quickstart: hard-coded admin password; Thanos TLS verification skipped.
+6. Mutable image tags with pull policy Always; no digests; no FIPS build path.

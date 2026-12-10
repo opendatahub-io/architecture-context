@@ -1,0 +1,146 @@
+llm-d-model-service: Security Network Diagram (RHOAI 3.7)
+Source: architecture/rhoai-3.7/llm-d-model-service.md (commit 403e983, upstream main, DEPRECATED)
+
+==========================================================================================
+ CONTROL PLANE PATH (controller)
+==========================================================================================
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│  USER / GITOPS                                                                         │
+│                                                                                        │
+│  [User / GitOps]                                                                       │
+│         │ Port: 6443/TCP   Protocol: HTTPS   Encryption: TLS 1.2+                      │
+│         │ Auth: User token + Kubernetes RBAC (admin/editor/viewer roles)               │
+│         │ Action: create ModelService (CRD CEL: routing.modelName immutable;           │
+│         │         no admission webhook)                                                │
+│         ▼                                                                              │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│  CLUSTER CONTROL PLANE                                                                 │
+│                                                                                        │
+│  [kube-apiserver]  6443/TCP HTTPS, TLS 1.2+                                            │
+│         ▲                                                                              │
+│         │ Port: 6443/TCP   Protocol: HTTPS (REST + watch)   Encryption: TLS 1.2+       │
+│         │ Auth: ServiceAccount token (client-go, cluster CA validation,                │
+│         │       no InsecureSkipVerify)                                                 │
+│         │ AuthZ: modelservice-manager-role + $EPP_CLUSTER_ROLE (cluster-wide)          │
+│         │                                                                              │
+├─────────┼──────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: modelservice-system                                                        │
+│         │                                                                              │
+│  [modelservice-controller-manager]  Deployment, 1 replica, leader election off         │
+│  - ServiceAccount: modelservice-controller-manager                                     │
+│  - Image: ghcr.io/llm-d/llm-d-model-service:0.0.1 (UBI9, UID 65532, restricted PSS)    │
+│  - Resources: limits 500m / 512Mi                                                      │
+│  - :8081/TCP HTTP  /healthz /readyz  (no TLS, no auth; kubelet probes)                 │
+│  - :8443/TCP HTTPS /metrics (TLS Go defaults, HTTP/1.1 only, self-signed unless        │
+│                     --metrics-cert-path; Bearer → TokenReview + SubjectAccessReview)   │
+│  - Webhook server constructed but no webhooks registered (scaffold)                    │
+│         ▲                                                                              │
+│         │ Port: 8443/TCP   Protocol: HTTPS   Encryption: TLS (self-signed default)     │
+│         │ Auth: Bearer token → TokenReview/SAR (requires get /metrics,                 │
+│         │       modelservice-metrics-reader)                                           │
+│  [Service: modelservice-controller-manager-metrics-service]  ClusterIP 8443/TCP        │
+│         ▲                                                                              │
+│         │                                                                              │
+│  [Prometheus]  (ServiceMonitor + NetworkPolicy overlays exist but are disabled)        │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+==========================================================================================
+ DATA PLANE PATH (resources created per ModelService in tenant namespace)
+==========================================================================================
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│  EXTERNAL (Untrusted)                                                                  │
+│                                                                                        │
+│  [Inference Client]                                                                    │
+│         │ Port: Gateway listener   Protocol: HTTP(S)                                   │
+│         │ Encryption: determined by Gateway   Auth: determined by Gateway policy       │
+│         ▼                                                                              │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│  INGRESS (Platform Gateway: Istio / kgateway)                                          │
+│                                                                                        │
+│  [Platform Gateway]  Gateway `allowedRoutes` limits cross-namespace HTTPRoutes         │
+│  - HTTPRoute <msvc>-http-route (parentRefs = spec.routing.gatewayRefs, max 32)         │
+│  - Backend: InferencePool                                                              │
+│         │                                       │                                      │
+│         │ Port: EPP port (BaseConfig)           │ Port: spec.routing.ports             │
+│         │ Protocol: gRPC (ext-proc)             │ Protocol: HTTP                       │
+│         │ Encryption: per EPP config            │ Encryption: per vLLM config          │
+│         │ Auth: None (in-cluster)               │ Auth: None                           │
+│         ▼                                       ▼                                      │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│  NAMESPACE: <ModelService namespace> (tenant)                                          │
+│                                                                                        │
+│  [EPP Deployment + Service]                     [Prefill / Decode Deployments + Svcs]  │
+│  - SA: <msvc> EPP SA                            - SA: PD ServiceAccount                │
+│    imagePullSecrets: --epp-pull-secrets           imagePullSecrets: --pd-pull-secrets  │
+│  - RoleBinding <msvc>-epp-rolebinding           - Image: vLLM (from preset/CR)         │
+│    → ClusterRole $EPP_CLUSTER_ROLE              - HF_HOME=/model-cache                 │
+│  - Picks target pod via InferencePool           - HF_TOKEN env from Secret             │
+│                                                   (spec.modelArtifacts.authSecretName) │
+│                                                 - pvc://<claim>/<path> mounted         │
+│                                                   (same namespace only)                │
+│                                                         │                              │
+│                                                         │ Port: 443/TCP  HTTPS  TLS    │
+│                                                         │ Auth: HF_TOKEN (optional)    │
+│                                                         ▼                              │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│  EXTERNAL SERVICES                                                                     │
+│                                                                                        │
+│  [HuggingFace Hub]  model download for hf:// URIs (by vLLM pods, not by controller)    │
+│  (oci:// advertised in README but commented out in code; not supported)                │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+RBAC Summary:
+- ClusterRole: modelservice-manager-role  (bound cluster-wide to modelservice-controller-manager)
+  - "": configmaps, serviceaccounts      → create, delete, get, list, patch, update, watch
+  - "": services                         → create, delete, list, patch, update, watch
+  - apps: deployments                    → create, delete, get, list, patch, update, watch
+  - apps: deployments/scale              → patch, update
+  - gateway.networking.k8s.io: httproutes → create, delete, get, list, patch, update, watch
+  - inference.networking.x-k8s.io: inferencemodels, inferencepools → full CRUD + watch
+  - llm-d.ai: modelservices              → create, delete, get, list, patch, update, watch
+  - llm-d.ai: modelservices/finalizers   → update
+  - llm-d.ai: modelservices/status       → get, patch, update
+  - rbac.authorization.k8s.io: rolebindings → create, delete, get, list, patch, update, watch
+- ClusterRole: $EPP_CLUSTER_ROLE (operator-defined)
+  - Bound cluster-wide to controller SA (modelservice-manager-epp-rolebinding) so escalation
+    checks pass; bound per-namespace to each EPP SA (<msvc>-epp-rolebinding)
+- ClusterRole: modelservice-metrics-auth-role → tokenreviews create, subjectaccessreviews create
+- ClusterRole: modelservice-metrics-reader → nonResourceURL /metrics get
+- Role: modelservice-leader-election-role (modelservice-system) → configmaps/leases CRUD, events create/patch
+- User roles: modelservice-modelservice-{admin,editor,viewer}-role on llm-d.ai modelservices
+- Template leftover (deploy/, not used by controller): exec-rolebinding grants
+  Group system:authenticated → pods/exec create on one named pod. DO NOT APPLY.
+
+Service Mesh Configuration:
+- None created by the controller. No PeerAuthentication / AuthorizationPolicy.
+- Data-plane encryption and auth depend on the platform Gateway and EPP/vLLM configuration.
+- Optional NetworkPolicy (config/network-policy, disabled): limits :8443 to namespaces
+  labelled metrics: enabled.
+
+Secrets:
+- <spec.modelArtifacts.authSecretName> (Opaque, key HF_TOKEN) - HuggingFace token injected
+  as env into PD containers; user/platform provisioned; no rotation
+- --epp-pull-secrets / --pd-pull-secrets (kubernetes.io/dockerconfigjson) - added to generated
+  SAs' imagePullSecrets; must exist in every tenant namespace; no rotation
+- metrics-server-cert (kubernetes.io/tls, optional, disabled by default) - cert-manager,
+  certwatcher reload
+- Controller has NO secrets RBAC; it only references Secrets by name in pod specs.
+
+Crypto / FIPS:
+- Go stdlib crypto/tls, default config (min TLS 1.2, max TLS 1.3, default ciphers)
+- CGO_ENABLED=0 static build, no strictfipsruntime → would fail check-payload; NOT FIPS
+- Base images unpinned (golang:1.24, ubi9/ubi:latest); no Konflux/Hermeto; built via GitHub
+  Actions to ghcr.io/llm-d
+
+Security Findings / Risks:
+1. Confused deputy (cross-namespace ConfigMaps): spec.baseConfigMapRef.namespace is used as
+   given, so any ModelService author can make the controller GET any ConfigMap cluster-wide
+   (child_resources.go:234-242). BaseConfig ConfigMaps with explicit namespace are created or
+   MERGED over existing ConfigMaps in other namespaces with a cross-namespace ownerReference,
+   which GC may later delete (child_resources.go:367-383).
+2. RBAC delegation: controller effective permissions = manager role + operator-supplied
+   $EPP_CLUSTER_ROLE (cluster-wide).
+3. No pruning: CreateOrUpdate merges with mergo.WithOverride; removed fields persist (drift).
+4. Cluster-wide caching of ConfigMaps/Deployments (broad read, memory footprint).
+5. Health endpoints :8081 unauthenticated (by design).
+6. Project deprecated upstream; superseded by llm-d-incubation/llm-d-modelservice Helm chart.

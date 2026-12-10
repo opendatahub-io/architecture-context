@@ -1,0 +1,49 @@
+sequenceDiagram
+    participant DSPO as Data Science Pipelines Operator
+    participant Init as odh-pipelines-components<br/>init container
+    participant Vol as Shared volume<br/>/config/managed-pipelines
+    participant API as KFP API server
+    participant Step as KFP step pod<br/>odh-autorag
+    participant S3 as S3 storage<br/>443/TCP HTTPS
+    participant MaaS as MaaS<br/>443/TCP HTTPS
+    participant VDB as Vector DB<br/>gRPC / PostgreSQL / Bolt
+    participant MLflow as MLflow<br/>443/TCP HTTPS
+    participant Client as Client
+    participant GW as OpenShell gateway / Route<br/>443/TCP HTTPS
+    participant Kit as agentic-rag auth_wrapper<br/>127.0.0.1:8080 HTTP
+    participant K8s as Kubernetes API<br/>443/TCP HTTPS
+
+    Note over DSPO,API: Flow 1 - Managed pipeline staging (DSPA startup)
+    DSPO->>API: Deploy KFP API server pod with init container<br/>env RELATED_IMAGE_*
+    API->>Init: Start init container
+    alt any RELATED_IMAGE_* non-empty
+        Init->>Init: Re-import pipeline modules and recompile
+    else no overrides
+        Init->>Init: Use prebuilt YAML from read-only /app
+    end
+    Init->>Vol: Write {name}.yaml + managed-pipelines.json<br/>Filesystem (pod volume)
+    Init-->>API: Exit 0
+    API->>Vol: Read staged pipelines into catalog
+
+    Note over Step,MLflow: Flow 2 - AutoRAG optimization run (user namespace)
+    Step->>S3: documents_discovery / text_extraction<br/>HTTPS TLS, AWS keys from input/test secrets
+    S3-->>Step: Documents and test data
+    Step->>MaaS: search_space_preparation / models_pre_selector<br/>HTTPS TLS, MAAS_API_KEY
+    MaaS-->>Step: Chat + embedding responses
+    Step->>VDB: rag_templates_optimization indexing/retrieval<br/>optional TLS, DB secret credentials
+    Step->>MLflow: Log run<br/>HTTPS TLS, Bearer projected SA token
+    Step->>API: Starter kit + report artifacts<br/>KFP artifact store (DSPA-managed TLS)
+
+    Note over Client,K8s: Flow 3 - Generated agentic-rag request (user-deployed)
+    Client->>GW: POST /v1/responses<br/>HTTPS TLS, Bearer or X-Api-Key
+    GW->>Kit: Forward 8080/TCP HTTP (sandbox loopback)<br/>forwarded token
+    Kit->>K8s: POST tokenreviews<br/>HTTPS, CA pinned, Bearer K8S_REVIEWER_TOKEN
+    K8s-->>Kit: authenticated + username
+    alt unauthenticated or ALLOWED_SA_USERNAME mismatch or error
+        Kit-->>GW: 401/403 (fail-closed)
+    else authorized
+        Kit->>MaaS: Chat + embeddings via proxychains to<br/>OpenShell HTTP CONNECT proxy, MAAS_API_KEY
+        Kit->>VDB: Retrieve context via proxy, DB creds
+        Kit-->>GW: RAG answer (optional SSE stream)
+    end
+    GW-->>Client: Response
