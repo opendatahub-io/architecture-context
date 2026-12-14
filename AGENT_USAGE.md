@@ -53,7 +53,7 @@ Versions follow the pattern `rhoai-{major}.{minor}` for a GA corpus and
 ls architecture/ | sort -V
 ```
 
-As of December 2026, versions range from `rhoai-2.14` through `rhoai-3.7`
+As of December 2026, versions range from `rhoai-2.6` through `rhoai-3.7`
 (95 components). **Which version should agents read?** The corpus is used for
 planning future features, so read the **most recent corpus, shipped or not**:
 sort version components numerically, and a bare `rhoai-X.Y` directory (a GA
@@ -200,7 +200,7 @@ Component names in filenames match the repository names from the `red-hat-data-s
 | `data-science-pipelines-operator.md` | red-hat-data-services/data-science-pipelines-operator | Pipeline infrastructure operator |
 | `model-registry-operator.md` | red-hat-data-services/model-registry-operator | Model registry lifecycle |
 
-The number of components grows across versions (e.g., `rhoai-2.14` has ~10 components, `rhoai-3.5` has ~49, `rhoai-3.7` has 95).
+The number of components grows across versions (e.g., `rhoai-2.6` has 22 components, `rhoai-3.5` has 68, `rhoai-3.7` has 95).
 
 ## Common Agent Tasks
 
